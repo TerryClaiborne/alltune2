@@ -5,8 +5,10 @@ require_once dirname(__DIR__) . '/app/Support/AppSession.php';
 \App\Support\AppSession::start();
 
 require_once dirname(__DIR__) . '/app/Support/Config.php';
+require_once dirname(__DIR__) . '/app/Support/StatusHelperCache.php';
 
 use App\Support\Config;
+use App\Support\StatusHelperCache;
 
 header('Content-Type: application/json; charset=UTF-8');
 
@@ -1305,14 +1307,54 @@ $dvswitchLinkActive = $dvswitchAutoloaded || $dmrReady || $managedDvSwitchMode !
 $forcedPrivateNode = session_forces_private_node($selectedMode, $managedDvSwitchMode !== '' ? $managedDvSwitchMode : $lastMode, $dmrNetwork, $dmrActiveNetwork, $dmrReady, $dvswitchAutoloaded);
 $autoloadDvSwitch = $autoloadDvSwitch || $forcedPrivateNode;
 
+// Choose the helper whose health cache deserves the shortest refresh interval.
+// This is only a refresh priority hint; live UI activity is never blocked on it.
+$helperPreferredMode = normalize_mode(
+    $dmrActiveNetwork !== ''
+        ? $dmrActiveNetwork
+        : ($managedDvSwitchMode !== '' ? $managedDvSwitchMode : $lastMode)
+);
+$helperPreferredKey = match ($helperPreferredMode) {
+    'BM' => 'bm',
+    'TGIF' => 'tgif',
+    'M17' => 'm17',
+    'IPSC3' => 'ipsc3',
+    default => '',
+};
+
 // All session-backed UI state has now been read. Release the lock before
-// helper, Asterisk, AMI, log, and Favorites work so other requests can run.
+// Asterisk, AMI, log, Favorites, and any background cache scheduling so
+// connect/disconnect actions are never blocked by a status request.
 session_write_close();
+
+// Slow backend helpers are intentionally NOT executed on this request path.
+// The browser needs fresh Asterisk/keyed state every poll, but helper health
+// can be cached. connect.php writes fresh helper results immediately whenever
+// this browser starts/tunes/stops a backend; a low-priority background refresh
+// keeps the cache honest for external crashes or changes.
+StatusHelperCache::maybeScheduleRefresh($helperPreferredKey);
 
 $favorites = load_favorites_file(dirname(__DIR__) . '/data/favorites.txt');
 
+$bmFallbackActive = $dmrActiveNetwork === 'BM'
+    || ($dmrNetwork === 'BM' && $dmrReady)
+    || $managedDvSwitchMode === 'BM';
+$bmFallbackTarget = $dmrActiveTarget !== ''
+    ? $dmrActiveTarget
+    : ($managedDvSwitchMode === 'BM' ? $managedDvSwitchTarget : '');
 $bmReceive = session_may_have_bm_runtime($selectedMode, $lastMode, $dmrNetwork, $dmrActiveNetwork, $lastStatus)
-    ? read_bm_receive_helper_status()
+    ? (StatusHelperCache::data('bm') ?? [
+        'available' => is_file('/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh'),
+        'ok' => $bmFallbackActive,
+        'active' => $bmFallbackActive,
+        'target' => $bmFallbackTarget,
+        'message' => '',
+        'stfu_running' => $bmFallbackActive,
+        'mmdvm_bridge' => '',
+        'pid' => '',
+        'version' => '',
+        'raw_output' => '',
+    ])
     : [
         'available' => false,
         'ok' => false,
@@ -1325,26 +1367,49 @@ $bmReceive = session_may_have_bm_runtime($selectedMode, $lastMode, $dmrNetwork, 
         'version' => '',
         'raw_output' => '',
     ];
-// TGIFD helper status is safe to read while idle. It does not start TGIFD,
-// does not require network credentials, and lets the dashboard know TGIFD is available.
-$tgifd = read_tgifd_helper_status();
-$m17HelperRaw = shell_run('sudo -n ' . escapeshellarg(dirname(__DIR__) . '/m17d/alltune2-m17d-helper.sh') . ' status');
-$m17Helper = json_decode($m17HelperRaw, true);
-if (!is_array($m17Helper)) $m17Helper = ['ok' => false, 'active' => false, 'running' => true, 'ready' => false, 'audio_recovered' => false, 'target' => '', 'message' => 'M17D status unavailable'];
 
-$ipsc3HelperRaw = shell_run('sudo -n ' . escapeshellarg(dirname(__DIR__) . '/ipsc3/alltune2-ipsc3d-helper.sh') . ' status');
-$ipsc3Helper = json_decode($ipsc3HelperRaw, true);
-if (!is_array($ipsc3Helper)) {
-    $ipsc3Helper = [
-        'ok' => false,
-        'active' => false,
-        'target' => '',
-        'ipsc3d_running' => true,
-        'analog_bridge' => '',
-        'private_node_linked' => false,
-        'pid' => '',
-    ];
-}
+$tgifFallbackActive = $dmrActiveNetwork === 'TGIF'
+    || ($dmrNetwork === 'TGIF' && $dmrReady)
+    || $managedDvSwitchMode === 'TGIF';
+$tgifFallbackTarget = $dmrActiveTarget !== ''
+    ? $dmrActiveTarget
+    : ($managedDvSwitchMode === 'TGIF' ? $managedDvSwitchTarget : '');
+$tgifd = StatusHelperCache::data('tgif') ?? [
+    'available' => is_file(dirname(__DIR__) . '/tgif/alltune2-tgifd-helper.sh'),
+    'ok' => $tgifFallbackActive,
+    'active' => $tgifFallbackActive,
+    'target' => $tgifFallbackTarget,
+    'message' => '',
+    'tgif_running' => $tgifFallbackActive,
+    'mmdvm_bridge' => '',
+    'analog_bridge' => '',
+    'pid' => '',
+    'version' => '',
+    'raw_output' => '',
+];
+
+$m17FallbackActive = $lastMode === 'M17';
+$m17Helper = StatusHelperCache::data('m17') ?? [
+    'ok' => $m17FallbackActive,
+    'active' => $m17FallbackActive,
+    'running' => $m17FallbackActive,
+    'ready' => $m17FallbackActive,
+    'audio_recovered' => false,
+    'target' => $m17FallbackActive ? $lastTarget : '',
+    'message' => '',
+];
+
+$ipsc3FallbackActive = $managedDvSwitchMode === 'IPSC3' || $lastMode === 'IPSC3';
+$ipsc3Helper = StatusHelperCache::data('ipsc3') ?? [
+    'ok' => $ipsc3FallbackActive,
+    'active' => $ipsc3FallbackActive,
+    'target' => $ipsc3FallbackActive ? ($managedDvSwitchTarget !== '' ? $managedDvSwitchTarget : $lastTarget) : '',
+    'ipsc3d_running' => $ipsc3FallbackActive,
+    'analog_bridge' => '',
+    'private_node_linked' => false,
+    'pid' => '',
+    'message' => '',
+];
 
 
 if ($bmReceive['active']) {

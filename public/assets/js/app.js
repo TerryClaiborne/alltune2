@@ -45,6 +45,11 @@
         managedConnectionMissingSince: 0,
         pendingPrivateDisconnectTimer: null,
         privateLinkReconnectPending: false,
+        // Persistent speech ownership across action responses and status polls.
+        // A late status sample is confirmation, not a second connection event.
+        spokenConnectedNodes: new Set(),
+        pendingManagedSpeechConfirmation: false,
+        managedActionAudioSignature: '',
         activeModePointerNode: '',
         activeModePointerTimer: null,
         manualAutoloadPreference: null,
@@ -390,13 +395,18 @@
         return `Node ${formatNodeForSpeech(normalizedNode)}`;
     }
 
-    function announceNodeConnected(node) {
+    function announceNodeConnected(node, newConnection = false) {
         const normalizedNode = String(node || '').trim();
         const speechLabel = audioSpeechLabelForNodeId(normalizedNode);
         if (speechLabel === '') {
             return;
         }
 
+        if (!newConnection && state.spokenConnectedNodes.has(normalizedNode)) {
+            return;
+        }
+
+        state.spokenConnectedNodes.add(normalizedNode);
         speakAudioAlert(
             `${speechLabel} has connected`,
             `connect:${normalizedNode}`
@@ -410,6 +420,14 @@
             return;
         }
 
+        if (!state.spokenConnectedNodes.has(normalizedNode)) {
+            return;
+        }
+
+        state.spokenConnectedNodes.delete(normalizedNode);
+        if (normalizedNode === configuredDvSwitchNodeFromDom()) {
+            state.managedActionAudioSignature = '';
+        }
         speakAudioAlert(
             `${speechLabel} has disconnected`,
             `disconnect:${normalizedNode}`
@@ -492,6 +510,21 @@
             : [];
 
         return links.some((link) => linkLooksKeyed(link));
+    }
+
+    function allstarSummaryLooksKeyed(allstarPayload) {
+        const links = Array.isArray(allstarPayload?.connected_nodes)
+            ? allstarPayload.connected_nodes
+            : [];
+        const dvswitchNode = configuredDvSwitchNodeFromDom();
+
+        return links.some((link) => {
+            const node = String(link?.node ?? link?.target ?? '').trim();
+            if (dvswitchNode !== '' && node === dvswitchNode) {
+                return false;
+            }
+            return linkLooksKeyed(link);
+        });
     }
 
     function dvswitchLinkLooksKeyed(allstarPayload) {
@@ -650,6 +683,45 @@
         return state.cachedDvSwitchNode || '';
     }
 
+    function commitManagedActionAudioOwnership(statusText) {
+        const normalizedStatus = normalizeStatusText(statusText);
+        const upperStatus = normalizedStatus.toUpperCase();
+        const managedConnect = (
+            upperStatus.startsWith('CONNECTED: M17 ') ||
+            upperStatus.startsWith('CONNECTED: YSF TARGET') ||
+            upperStatus.startsWith('CONNECTED: D-STAR TARGET') ||
+            upperStatus.startsWith('CONNECTED: DSTAR TARGET') ||
+            upperStatus.startsWith('CONNECTED: P25 TARGET') ||
+            upperStatus.startsWith('CONNECTED: NXDN TARGET') ||
+            (/^CONNECTED:\s+TG\s+/i.test(normalizedStatus) && (
+                upperStatus.includes('(BM)') ||
+                upperStatus.includes('(TGIF)') ||
+                upperStatus.includes('(IPSC3)')
+            ))
+        );
+
+        if (!managedConnect) {
+            return;
+        }
+
+        const mode = normalizeMode(state.activeManagedDvSwitchMode);
+        const target = String(state.activeManagedDvSwitchTarget || '').trim();
+        if (!modeForcesDvSwitch(mode) || target === '') {
+            return;
+        }
+
+        // The successful action response is authoritative for the operation
+        // initiated by this browser. Commit its exact mode/target signature now
+        // so delayed full-status reconciliation can only confirm it, never
+        // manufacture a second Connected announcement for the same operation.
+        const signature = `${mode}:${target}`;
+        state.managedConnectionSignature = signature;
+        state.managedActionAudioSignature = signature;
+        state.managedConnectionAudioInitialized = true;
+        state.managedConnectionMissingSince = 0;
+        state.pendingManagedSpeechConfirmation = false;
+    }
+
     function announceImmediateActionAudio(statusText) {
         const normalizedStatus = normalizeStatusText(statusText);
         const upperStatus = normalizedStatus.toUpperCase();
@@ -659,7 +731,7 @@
             if (upperStatus.startsWith('CONNECTED:')) {
                 const signature = `connect:${directNode}`;
                 markImmediateAudioEvent(signature);
-                announceNodeConnected(directNode);
+                announceNodeConnected(directNode, true);
                 return;
             }
 
@@ -687,7 +759,8 @@
         ) {
             const signature = `connect:${dvswitchNode}`;
             markImmediateAudioEvent(signature);
-            announceNodeConnected(dvswitchNode);
+            state.pendingManagedSpeechConfirmation = true;
+            announceNodeConnected(dvswitchNode, true);
             return;
         }
 
@@ -701,7 +774,8 @@
         ) {
             const signature = `connect:${dvswitchNode}`;
             markImmediateAudioEvent(signature);
-            announceNodeConnected(dvswitchNode);
+            state.pendingManagedSpeechConfirmation = true;
+            announceNodeConnected(dvswitchNode, true);
             return;
         }
 
@@ -790,6 +864,7 @@
 
             if (now - state.managedConnectionMissingSince >= 3500) {
                 state.managedConnectionSignature = '';
+                state.pendingManagedSpeechConfirmation = false;
             }
             return;
         }
@@ -800,9 +875,14 @@
         if (snapshot.signature !== state.managedConnectionSignature) {
             state.managedConnectionSignature = snapshot.signature;
             const dvswitchNode = configuredDvSwitchNodeFromDom();
-            const signature = `connect:${dvswitchNode}`;
-            if (dvswitchNode !== '' && !shouldSuppressImmediateFollowup(signature)) {
-                announceNodeConnected(dvswitchNode);
+            const actionAlreadyAnnounced =
+                snapshot.signature === state.managedActionAudioSignature ||
+                state.pendingManagedSpeechConfirmation;
+            state.pendingManagedSpeechConfirmation = false;
+
+            if (dvswitchNode !== '' && !actionAlreadyAnnounced) {
+                // An externally observed managed target change is a genuine new event.
+                announceNodeConnected(dvswitchNode, true);
             }
         }
     }
@@ -846,6 +926,7 @@
 
         if (!state.audioStateInitialized) {
             state.previousConnectedNodes = currentNodes.slice();
+            currentNodes.forEach((node) => state.spokenConnectedNodes.add(node));
             state.audioStateInitialized = true;
 
             if (state.muteAudioAnnouncements && currentNodes.length === 0) {
@@ -893,7 +974,10 @@
              * silent. A real network/target change is announced separately by
              * syncManagedConnectionAudio().
              */
-            if (resumedManagedPrivateLink) {
+            if (resumedManagedPrivateLink || (
+                normalizedNode === dvswitchNode && state.managedConnectionSignature !== ''
+            )) {
+                state.spokenConnectedNodes.add(normalizedNode);
                 return;
             }
 
@@ -914,6 +998,7 @@
 
             const signature = `disconnect:${normalizedNode}`;
             if (shouldSuppressImmediateFollowup(signature)) {
+                state.spokenConnectedNodes.delete(normalizedNode);
                 return;
             }
 
@@ -2836,7 +2921,45 @@
             : [];
         const dvswitchNode = configuredDvSwitchNodeFromDom();
 
-        const links = rawLinks.slice().sort((left, right) => {
+        /*
+         * app_rpt can briefly expose both the old and replacement live row for
+         * the same numeric node while an AllStar Transceive/Local Monitor
+         * switch is in progress.  That is one logical connection, not two.
+         * Collapse only a node that this browser is actively switching, and
+         * prefer the row that already reports the requested mode.  Do not
+         * globally de-duplicate links: separate IAX/client rows must remain
+         * visible and unrelated connection state must stay untouched.
+         */
+        const transitionRows = new Map();
+        const displaySourceLinks = [];
+
+        rawLinks.forEach((link) => {
+            const rawNode = String(link?.node ?? link?.target ?? '').trim();
+            const pending = rawNode !== '' ? state.pendingModeSwitches.get(rawNode) : null;
+
+            if (!pending || !/^\d+$/.test(rawNode)) {
+                displaySourceLinks.push(link);
+                return;
+            }
+
+            const existingIndex = transitionRows.get(rawNode);
+            if (existingIndex === undefined) {
+                transitionRows.set(rawNode, displaySourceLinks.length);
+                displaySourceLinks.push(link);
+                return;
+            }
+
+            const existing = displaySourceLinks[existingIndex];
+            const requestedMode = String(pending.mode || '').trim();
+            const existingMode = connectedLinkMode(existing);
+            const candidateMode = connectedLinkMode(link);
+
+            if (candidateMode === requestedMode && existingMode !== requestedMode) {
+                displaySourceLinks[existingIndex] = link;
+            }
+        });
+
+        const links = displaySourceLinks.slice().sort((left, right) => {
             const leftNode = String(left?.node ?? left?.target ?? '').trim();
             const rightNode = String(right?.node ?? right?.target ?? '').trim();
 
@@ -3948,6 +4071,7 @@
                     ) ? 6500 : 1200;
 
                     markAudioSettleWindow(audioSettleMs);
+                    commitManagedActionAudioOwnership(actionStatusText);
                     announceImmediateActionAudio(actionStatusText);
                 }
             }

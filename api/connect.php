@@ -7,9 +7,11 @@ require_once dirname(__DIR__) . '/app/Support/AppSession.php';
 require_once dirname(__DIR__) . '/app/Support/Config.php';
 require_once dirname(__DIR__) . '/app/Support/AppAuth.php';
 require_once dirname(__DIR__) . '/app/Support/ApiAuthGuard.php';
+require_once dirname(__DIR__) . '/app/Support/StatusHelperCache.php';
 
 use App\Support\ApiAuthGuard;
 use App\Support\Config;
+use App\Support\StatusHelperCache;
 
 header('Content-Type: application/json');
 
@@ -66,6 +68,7 @@ function bm_receive_run(string $action, ?string $target = null): array
 
     if (is_array($decoded)) {
         $GLOBALS['bm_receive_status_cache'] = $decoded;
+        StatusHelperCache::put('bm', $decoded);
         return $decoded;
     }
 
@@ -132,6 +135,7 @@ function tgifd_run(string $action, ?string $target = null): array
 
     if (is_array($decoded)) {
         $GLOBALS['tgifd_status_cache'] = $decoded;
+        StatusHelperCache::put('tgif', $decoded);
         return $decoded;
     }
 
@@ -185,7 +189,11 @@ function m17d_run(string $action, ?string $target = null): array
     if ($target !== null) $cmd .= ' ' . escapeshellarg($target);
     $raw = shell_run($cmd);
     $result = json_decode($raw, true);
-    return is_array($result) ? $result : [
+    if (is_array($result)) {
+        StatusHelperCache::put('m17', $result);
+        return $result;
+    }
+    return [
         'ok' => false, 'active' => false, 'running' => true, 'ready' => false, 'audio_recovered' => false, 'target' => '',
         'message' => 'M17D helper failed or did not return JSON.',
     ];
@@ -211,7 +219,12 @@ function ipsc3d_run(string $action, ?string $target = null, ?string $slot = null
     $raw = shell_run($cmd);
     $result = json_decode($raw, true);
 
-    return is_array($result) ? $result : [
+    if (is_array($result)) {
+        StatusHelperCache::put('ipsc3', $result);
+        return $result;
+    }
+
+    return [
         'ok' => false,
         'active' => false,
         'target' => '',

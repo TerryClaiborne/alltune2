@@ -10,10 +10,14 @@ CSS_DIR="$ASSETS_DIR/css"
 JS_DIR="$ASSETS_DIR/js"
 API_DIR="$APP_DIR/api"
 APP_CODE_DIR="$APP_DIR/app"
+BIN_DIR="$APP_DIR/bin"
 DATA_DIR="$APP_DIR/data"
 DOCS_DIR="$APP_DIR/docs"
 LOGS_DIR="$APP_DIR/logs"
 RUN_DIR="$APP_DIR/run"
+STATUS_CACHE_DIR="$RUN_DIR/status-cache"
+STATUS_CACHE_HELPER="$APP_CODE_DIR/Support/StatusHelperCache.php"
+STATUS_CACHE_REFRESH="$BIN_DIR/alltune2-status-cache-refresh.php"
 BMTD_DIR="$APP_DIR/bmtd"
 BMTD_CONFIG_DIR="$BMTD_DIR/config"
 BMTD_DOCS_DIR="$BMTD_DIR/docs"
@@ -503,8 +507,8 @@ select_backend_binaries_for_arch() {
 
 make_dirs() {
     log "Ensuring required directories exist..."
-    mkdir -p "$PUBLIC_DIR" "$ASSETS_DIR" "$CSS_DIR" "$JS_DIR" "$API_DIR" "$APP_CODE_DIR"
-    mkdir -p "$DATA_DIR" "$DOCS_DIR" "$LOGS_DIR" "$RUN_DIR" \
+    mkdir -p "$PUBLIC_DIR" "$ASSETS_DIR" "$CSS_DIR" "$JS_DIR" "$API_DIR" "$APP_CODE_DIR" "$BIN_DIR"
+    mkdir -p "$DATA_DIR" "$DOCS_DIR" "$LOGS_DIR" "$RUN_DIR" "$STATUS_CACHE_DIR" \
         "$BMTD_DIR" "$BMTD_CONFIG_DIR" "$BMTD_DOCS_DIR" \
         "$TGIF_DIR" "$TGIF_CONFIG_DIR" "$TGIF_DOCS_DIR" \
         "$M17_DIR" "$M17_CONFIG_DIR" "$M17_DOCS_DIR" \
@@ -1826,6 +1830,8 @@ check_required_repo_files() {
         "$BMTD_BINARY"
         "$BMTD_CONFIG_EXAMPLE"
         "$APP_DIR/app/Support/Config.php"
+        "$STATUS_CACHE_HELPER"
+        "$STATUS_CACHE_REFRESH"
         "$APP_DIR/api/connect.php"
         "$APP_DIR/api/status.php"
         "$APP_DIR/api/direct_link.php"
@@ -1967,6 +1973,7 @@ set_permissions() {
 
     local readonly_dirs=(
         "$APP_CODE_DIR"
+        "$BIN_DIR"
         "$API_DIR"
         "$PUBLIC_DIR"
         "$DOCS_DIR"
@@ -2041,6 +2048,12 @@ set_permissions() {
 
     chmod 0775 "$RUN_DIR"
     chown "$WEB_USER":"$WEB_GROUP" "$RUN_DIR"
+
+    chmod 0775 "$STATUS_CACHE_DIR"
+    chown "$WEB_USER":"$WEB_GROUP" "$STATUS_CACHE_DIR"
+
+    chmod 0644 "$STATUS_CACHE_REFRESH"
+    chown root:root "$STATUS_CACHE_REFRESH"
 
     chmod 0664 "$FAVORITES_FILE"
     chown "$WEB_USER":"$WEB_GROUP" "$FAVORITES_FILE"
@@ -2139,6 +2152,8 @@ check_php_syntax() {
 
     local php_files=(
         "$APP_DIR/app/Support/Config.php"
+        "$STATUS_CACHE_HELPER"
+        "$STATUS_CACHE_REFRESH"
         "$APP_DIR/api/connect.php"
         "$APP_DIR/api/status.php"
         "$APP_DIR/api/direct_link.php"
@@ -2168,6 +2183,23 @@ check_shell_syntax() {
     bash -n "$IPSC3_HELPER" || fail "Shell syntax check failed: $IPSC3_HELPER"
 
     log "Shell syntax checks passed."
+}
+
+check_status_cache_runtime() {
+    log "Checking status-cache runtime files..."
+
+    [[ -f "$STATUS_CACHE_HELPER" ]] || fail "Missing status-cache helper: $STATUS_CACHE_HELPER"
+    [[ -f "$STATUS_CACHE_REFRESH" ]] || fail "Missing status-cache refresh worker: $STATUS_CACHE_REFRESH"
+    [[ -d "$STATUS_CACHE_DIR" ]] || fail "Missing status-cache runtime directory: $STATUS_CACHE_DIR"
+
+    local cache_owner cache_mode
+    cache_owner="$(stat -c '%U:%G' "$STATUS_CACHE_DIR" 2>/dev/null || true)"
+    cache_mode="$(stat -c '%a' "$STATUS_CACHE_DIR" 2>/dev/null || true)"
+
+    [[ "$cache_owner" == "$WEB_USER:$WEB_GROUP" ]] || fail "Unexpected status-cache owner: ${cache_owner:-unknown}"
+    [[ "$cache_mode" == "775" ]] || fail "Unexpected status-cache mode: ${cache_mode:-unknown}"
+
+    log "Status-cache runtime files look present."
 }
 
 check_tgifd_runtime_files() {
@@ -3079,6 +3111,7 @@ main() {
     step "Running installer self-checks..."
     check_php_syntax
     check_shell_syntax
+    check_status_cache_runtime
     check_bmtd_runtime_files
     check_bmtd_binary
     check_tgifd_runtime_files
