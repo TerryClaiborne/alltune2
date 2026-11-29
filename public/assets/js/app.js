@@ -597,6 +597,20 @@
         const liveNodes = liveAllstarNodeSet(allstarPayload);
         const signature = `disconnect:${details.node}`;
 
+        /*
+         * A successful direct AllStar connect is announced immediately from the
+         * action response. The following status poll can briefly contain the
+         * previous AllStar snapshot before app_rpt reports the new link.
+         * Do not reinterpret that fresh authoritative connect as DISCONNECTED.
+         */
+        if (shouldSuppressImmediateFollowup(`connect:${details.node}`)) {
+            return {
+                statusText: normalizeStatusText(statusText),
+                corrected: false,
+                node: '',
+            };
+        }
+
         if (liveNodes.has(details.node)) {
             if (state.lastCorrectedDirectDisconnectSignature === signature) {
                 state.lastCorrectedDirectDisconnectSignature = '';
