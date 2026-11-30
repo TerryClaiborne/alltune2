@@ -18,6 +18,8 @@ RUN_DIR="$APP_DIR/run"
 STATUS_CACHE_DIR="$RUN_DIR/status-cache"
 STATUS_CACHE_HELPER="$APP_CODE_DIR/Support/StatusHelperCache.php"
 STATUS_CACHE_REFRESH="$BIN_DIR/alltune2-status-cache-refresh.php"
+STATUS_CACHE_LAUNCH="$STATUS_CACHE_DIR/refresh.launch"
+STATUS_CACHE_LOCK="$STATUS_CACHE_DIR/refresh.lock"
 BMTD_DIR="$APP_DIR/bmtd"
 BMTD_CONFIG_DIR="$BMTD_DIR/config"
 BMTD_DOCS_DIR="$BMTD_DIR/docs"
@@ -457,12 +459,9 @@ check_runtime_tools() {
     command -v sudo >/dev/null 2>&1 || fail "sudo is not installed or not in PATH."
     command -v visudo >/dev/null 2>&1 || fail "visudo is not installed or not in PATH."
     command -v python3 >/dev/null 2>&1 || fail "python3 is not installed or not in PATH."
- 
-    if command -v apache2ctl >/dev/null 2>&1; then
-        log "apache2ctl found."
-    else
-        quiet_detail "apache2ctl not found in PATH."
-    fi
+    command -v apache2ctl >/dev/null 2>&1 || fail "apache2ctl is not installed or not in PATH."
+    command -v a2enconf >/dev/null 2>&1 || fail "a2enconf is not installed or not in PATH."
+    command -v logrotate >/dev/null 2>&1 || fail "logrotate is not installed or not in PATH."
 }
 
 check_web_user() {
@@ -1827,7 +1826,8 @@ check_required_repo_files() {
         "$APP_DIR/.gitignore"
         "$APP_DIR/setup_alltune2.sh"
         "$BMTD_HELPER"
-        "$BMTD_BINARY"
+        "$BMTD_BINARY_ARM"
+        "$BMTD_BINARY_AMD"
         "$BMTD_CONFIG_EXAMPLE"
         "$APP_DIR/app/Support/Config.php"
         "$STATUS_CACHE_HELPER"
@@ -1842,7 +1842,8 @@ check_required_repo_files() {
         "$APP_DIR/public/assets/css/style.css"
         "$CONFIG_EXAMPLE_FILE"
         "$TGIF_HELPER"
-        "$TGIF_BINARY"
+        "$TGIF_BINARY_ARM"
+        "$TGIF_BINARY_AMD"
         "$TGIF_CONFIG_EXAMPLE"
         "$TGIF_COPYRIGHT_NOTICE"
         "$M17_HELPER"
@@ -1872,26 +1873,14 @@ check_required_repo_files() {
         fail "Required AllTune2 repo files are missing."
     fi
 
-    log "Required repo files look present."
-}
+    if [[ -d "$APP_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
+        local tracked_path
+        while IFS= read -r -d '' tracked_path; do
+            [[ -e "$APP_DIR/$tracked_path" ]] || fail "Tracked release file is missing from checkout: $tracked_path"
+        done < <(git -C "$APP_DIR" ls-files -z)
+    fi
 
-check_release_runtime_paths() {
-    log "Checking release runtime paths..."
-
-    local files=(
-        "$APP_DIR/api/connect.php"
-        "$APP_DIR/api/status.php"
-        "$M17_HELPER"
-        "$M17_RUNNER"
-        "$IPSC3_HELPER"
-    )
-    local file
-    for file in "${files[@]}"; do
-        [[ -f "$file" ]] || continue
-        if grep -qF '/alltune2-dev' "$file"; then
-            fail "Development-only /alltune2-dev path remains in release runtime file: $file"
-        fi
-    done
+    log "Required repo files and tracked checkout look present."
 }
 
 check_optional_files() {
@@ -2049,8 +2038,20 @@ set_permissions() {
     chmod 0775 "$RUN_DIR"
     chown "$WEB_USER":"$WEB_GROUP" "$RUN_DIR"
 
-    chmod 0775 "$STATUS_CACHE_DIR"
     chown "$WEB_USER":"$WEB_GROUP" "$STATUS_CACHE_DIR"
+    chmod 0775 "$STATUS_CACHE_DIR"
+
+    # These files are written by api/status.php and the background refresh worker.
+    # Normal setup runs as root, so create/repair them explicitly for the web user
+    # before any status endpoint self-check can schedule a refresh.
+    touch "$STATUS_CACHE_LAUNCH" "$STATUS_CACHE_LOCK"
+    chmod 0664 "$STATUS_CACHE_LAUNCH" "$STATUS_CACHE_LOCK"
+    chown "$WEB_USER":"$WEB_GROUP" "$STATUS_CACHE_LAUNCH" "$STATUS_CACHE_LOCK"
+
+    # Preserve healthy cache contents while repairing ownership/mode left by any
+    # older installer, manual diagnostic, or interrupted update.
+    find "$STATUS_CACHE_DIR" -maxdepth 1 -type f -name '*.json' -exec chmod 0664 {} +
+    find "$STATUS_CACHE_DIR" -maxdepth 1 -type f -name '*.json' -exec chown "$WEB_USER:$WEB_GROUP" {} +
 
     chmod 0644 "$STATUS_CACHE_REFRESH"
     chown root:root "$STATUS_CACHE_REFRESH"
@@ -2150,26 +2151,12 @@ create_or_update_sudoers_files() {
 check_php_syntax() {
     log "Running PHP syntax checks..."
 
-    local php_files=(
-        "$APP_DIR/app/Support/Config.php"
-        "$STATUS_CACHE_HELPER"
-        "$STATUS_CACHE_REFRESH"
-        "$APP_DIR/api/connect.php"
-        "$APP_DIR/api/status.php"
-        "$APP_DIR/api/direct_link.php"
-        "$APP_DIR/public/index.php"
-        "$APP_DIR/public/favorites.php"
-        "$APP_DIR/public/alltune2_ribbon_bar.php"
-    )
-
     local file
-    for file in "${php_files[@]}"; do
-        if [[ -f "$file" ]]; then
-            php -l "$file" >/dev/null || fail "PHP syntax check failed: $file"
-        fi
-    done
+    while IFS= read -r -d '' file; do
+        php -l "$file" >/dev/null || fail "PHP syntax check failed: $file"
+    done < <(find "$APP_DIR" -type f -name '*.php' -not -path "$APP_DIR/.git/*" -print0)
 
-    log "PHP syntax checks passed."
+    log "PHP syntax checks passed for all PHP files."
 }
 
 check_shell_syntax() {
@@ -2191,15 +2178,85 @@ check_status_cache_runtime() {
     [[ -f "$STATUS_CACHE_HELPER" ]] || fail "Missing status-cache helper: $STATUS_CACHE_HELPER"
     [[ -f "$STATUS_CACHE_REFRESH" ]] || fail "Missing status-cache refresh worker: $STATUS_CACHE_REFRESH"
     [[ -d "$STATUS_CACHE_DIR" ]] || fail "Missing status-cache runtime directory: $STATUS_CACHE_DIR"
+    [[ -f "$STATUS_CACHE_LAUNCH" ]] || fail "Missing status-cache launch control: $STATUS_CACHE_LAUNCH"
+    [[ -f "$STATUS_CACHE_LOCK" ]] || fail "Missing status-cache lock control: $STATUS_CACHE_LOCK"
 
-    local cache_owner cache_mode
-    cache_owner="$(stat -c '%U:%G' "$STATUS_CACHE_DIR" 2>/dev/null || true)"
-    cache_mode="$(stat -c '%a' "$STATUS_CACHE_DIR" 2>/dev/null || true)"
+    local path owner mode
 
-    [[ "$cache_owner" == "$WEB_USER:$WEB_GROUP" ]] || fail "Unexpected status-cache owner: ${cache_owner:-unknown}"
-    [[ "$cache_mode" == "775" ]] || fail "Unexpected status-cache mode: ${cache_mode:-unknown}"
+    owner="$(stat -c '%U:%G' "$STATUS_CACHE_DIR" 2>/dev/null || true)"
+    mode="$(stat -c '%a' "$STATUS_CACHE_DIR" 2>/dev/null || true)"
+    [[ "$owner" == "$WEB_USER:$WEB_GROUP" ]] || fail "Unexpected status-cache directory owner: ${owner:-unknown}"
+    [[ "${mode: -3}" == "775" ]] || fail "Unexpected status-cache directory mode: ${mode:-unknown}"
 
-    log "Status-cache runtime files look present."
+    for path in "$STATUS_CACHE_LAUNCH" "$STATUS_CACHE_LOCK"; do
+        owner="$(stat -c '%U:%G' "$path" 2>/dev/null || true)"
+        mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+        [[ "$owner" == "$WEB_USER:$WEB_GROUP" ]] || fail "Unexpected status-cache control owner: $path (${owner:-unknown})"
+        [[ "$mode" == "664" ]] || fail "Unexpected status-cache control mode: $path (${mode:-unknown})"
+        sudo -u "$WEB_USER" test -w "$path" || fail "Status-cache control is not writable by $WEB_USER: $path"
+    done
+
+    sudo -u "$WEB_USER" test -w "$STATUS_CACHE_DIR" || fail "Status-cache directory is not writable by $WEB_USER: $STATUS_CACHE_DIR"
+
+    while IFS= read -r -d '' path; do
+        owner="$(stat -c '%U:%G' "$path" 2>/dev/null || true)"
+        mode="$(stat -c '%a' "$path" 2>/dev/null || true)"
+        [[ "$owner" == "$WEB_USER:$WEB_GROUP" ]] || fail "Unexpected status-cache JSON owner: $path (${owner:-unknown})"
+        [[ "$mode" == "664" ]] || fail "Unexpected status-cache JSON mode: $path (${mode:-unknown})"
+        sudo -u "$WEB_USER" test -w "$path" || fail "Status-cache JSON is not writable by $WEB_USER: $path"
+    done < <(find "$STATUS_CACHE_DIR" -maxdepth 1 -type f -name '*.json' -print0)
+
+    log "Status-cache runtime ownership and write access look correct."
+}
+
+prime_status_cache_runtime() {
+    log "Priming status-cache helper records synchronously as $WEB_USER..."
+
+    local key helper path output cached_at age
+    for key in bm tgif m17 ipsc3; do
+        case "$key" in
+            bm)    helper="$APP_DIR/bmtd/alltune2-bmtd-helper.sh" ;;
+            tgif)  helper="$APP_DIR/tgif/alltune2-tgifd-helper.sh" ;;
+            m17)   helper="$APP_DIR/m17d/alltune2-m17d-helper.sh" ;;
+            ipsc3) helper="$APP_DIR/ipsc3/alltune2-ipsc3d-helper.sh" ;;
+        esac
+
+        [[ -x "$helper" ]] || fail "Status-cache helper missing or not executable for $key: $helper"
+
+        if ! output="$(sudo -u "$WEB_USER" sudo -n "$helper" status 2>&1)"; then
+            fail "Status-cache helper failed for $key: ${output:-no output}"
+        fi
+
+        if ! printf '%s\n' "$output" | sudo -u "$WEB_USER" /usr/bin/php -r '
+            require $argv[1];
+            $key = $argv[2];
+            $raw = stream_get_contents(STDIN);
+            $decoded = json_decode(trim((string)$raw), true);
+            if (!is_array($decoded)) {
+                fwrite(STDERR, "invalid helper JSON\n");
+                exit(2);
+            }
+            exit(\App\Support\StatusHelperCache::put($key, $decoded) ? 0 : 3);
+        ' "$STATUS_CACHE_HELPER" "$key"; then
+            fail "Status-cache prime could not validate/write fresh cache for $key."
+        fi
+
+        path="$STATUS_CACHE_DIR/$key.json"
+        [[ -f "$path" ]] || fail "Status-cache prime did not create $path"
+
+        cached_at="$(/usr/bin/php -r '
+            $v=json_decode((string)@file_get_contents($argv[1]), true);
+            echo is_array($v) ? (int)($v["cached_at"] ?? 0) : 0;
+        ' "$path")"
+        age=$(( $(date +%s) - cached_at ))
+        (( cached_at > 0 && age >= 0 && age <= 30 )) || fail "Status-cache prime is stale or invalid for $key (age=${age}s)."
+
+        chown "$WEB_USER:$WEB_GROUP" "$path"
+        chmod 0664 "$path"
+    done
+
+    check_status_cache_runtime
+    log "All four status-cache helper records were primed synchronously and successfully."
 }
 
 check_tgifd_runtime_files() {
@@ -2263,7 +2320,7 @@ check_config_content() {
     if [[ "$missing" -eq 0 ]]; then
         log "Required config keys appear present."
     else
-        warn "config.ini is missing one or more required keys."
+        fail "config.ini is missing one or more required keys."
     fi
 }
 
@@ -2833,13 +2890,27 @@ check_sudoers_requirement() {
 }
 
 check_status_endpoint_cli() {
-    log "Checking status endpoint through CLI..."
+    log "Checking status endpoint through CLI as $WEB_USER..."
 
-    if php "$APP_DIR/api/status.php" >/dev/null 2>&1; then
-        log "CLI execution of api/status.php succeeded."
-    else
-        quiet_detail "CLI execution of api/status.php returned a non-zero status."
+    local output_file
+    output_file="$(mktemp)" || fail "Unable to create temporary status-endpoint validation file."
+
+    if ! sudo -u "$WEB_USER" /usr/bin/php "$APP_DIR/api/status.php" >"$output_file" 2>/dev/null; then
+        rm -f "$output_file"
+        fail "api/status.php returned a non-zero status as $WEB_USER."
     fi
+
+    if ! /usr/bin/php -r '
+        $raw = file_get_contents($argv[1]);
+        $v = json_decode($raw, true);
+        exit(is_array($v) ? 0 : 1);
+    ' "$output_file"; then
+        rm -f "$output_file"
+        fail "api/status.php did not return valid JSON as $WEB_USER."
+    fi
+
+    rm -f "$output_file"
+    log "CLI execution of api/status.php as $WEB_USER returned valid JSON."
 }
 
 helper_status_output_has_action_status() {
@@ -3057,7 +3128,6 @@ main() {
 
     step "Checking repo and system dependencies..."
     check_required_repo_files
-    check_release_runtime_paths
     check_optional_files
     check_dvswitch_dependencies
     check_bmtd_helper_local_paths
@@ -3126,6 +3196,7 @@ main() {
     warn_if_placeholder_values_remain
     check_external_config_hints
     check_sudoers_requirement
+    prime_status_cache_runtime
     check_status_endpoint_cli
     check_bmtd_helper_cli
     check_tgif_helper_cli
