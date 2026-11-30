@@ -1,0 +1,208 @@
+AllTune2 Complete Uninstall
+===========================
+
+WARNING:
+This permanently removes the AllTune2 application, including its local
+config.ini, Favorites, backend configuration, logs, runtime files, and
+Git checkout from /var/www/html/alltune2.
+
+This does NOT remove ASL3, DVSwitch, Apache, PHP, Git, Python, logrotate,
+or other shared system packages. Those packages may have existed before
+AllTune2 or may be required by other applications.
+
+Existing manual backups under /var/backups/alltune2 are NOT removed.
+
+Copy and paste the entire block below into a terminal:
+
+sudo bash <<'ALLTUNE2_UNINSTALL'
+set -euo pipefail
+
+APP_DIR="/var/www/html/alltune2"
+
+echo
+echo "======================================"
+echo " AllTune2 Complete Uninstall"
+echo "======================================"
+echo
+
+if [ ! -d "$APP_DIR" ]; then
+    echo "AllTune2 application directory is already absent:"
+    echo "$APP_DIR"
+else
+    echo "Stopping any active AllTune2 native backends..."
+
+    for helper in \
+        "$APP_DIR/bmtd/alltune2-bmtd-helper.sh" \
+        "$APP_DIR/tgif/alltune2-tgifd-helper.sh" \
+        "$APP_DIR/m17d/alltune2-m17d-helper.sh" \
+        "$APP_DIR/ipsc3/alltune2-ipsc3d-helper.sh"
+    do
+        if [ -x "$helper" ]; then
+            "$helper" stop >/dev/null 2>&1 || true
+        fi
+    done
+fi
+
+echo "Stopping any remaining transient AllTune2 M17 service..."
+systemctl stop alltune2-m17d.service >/dev/null 2>&1 || true
+systemctl reset-failed alltune2-m17d.service >/dev/null 2>&1 || true
+
+echo "Stopping any remaining AllTune2 status-cache refresh process..."
+pkill -f '/var/www/html/alltune2/bin/alltune2-status-cache-refresh.php' \
+    >/dev/null 2>&1 || true
+
+echo "Restoring normal Analog_Bridge service when available..."
+systemctl restart analog_bridge.service >/dev/null 2>&1 || true
+
+echo "Removing AllTune2 sudoers files..."
+rm -f \
+    /etc/sudoers.d/alltune2-asterisk \
+    /etc/sudoers.d/alltune2-bmtd \
+    /etc/sudoers.d/alltune2-tgifd \
+    /etc/sudoers.d/alltune2-m17d \
+    /etc/sudoers.d/alltune2-ipsc3d \
+    /etc/sudoers.d/alltune2-mmdvm-bridge \
+    /etc/sudoers.d/alltune2-asterisk-service \
+    /etc/sudoers.d/alltune2-ysfgateway
+
+echo "Removing AllTune2 logrotate files..."
+rm -f \
+    /etc/logrotate.d/alltune2-bmtd \
+    /etc/logrotate.d/alltune2-tgifd \
+    /etc/logrotate.d/alltune2-m17d \
+    /etc/logrotate.d/alltune2-ipsc3d
+
+echo "Removing AllTune2 Apache configuration..."
+
+if command -v a2disconf >/dev/null 2>&1; then
+    a2disconf alltune2-security >/dev/null 2>&1 || true
+    a2disconf alltune2-polling  >/dev/null 2>&1 || true
+fi
+
+rm -f \
+    /etc/apache2/conf-enabled/alltune2-security.conf \
+    /etc/apache2/conf-enabled/alltune2-polling.conf \
+    /etc/apache2/conf-available/alltune2-security.conf \
+    /etc/apache2/conf-available/alltune2-polling.conf
+
+echo "Checking whether Apache shared polling filter is still needed..."
+
+SHARED_FILTER_IN_USE=0
+
+if grep -RqsE \
+    'dontlog_app_polling(_200)?[[:space:]]*=[[:space:]]*1|dontlog_app_polling(_200)?' \
+    /etc/apache2/conf-available \
+    /etc/apache2/conf-enabled \
+    2>/dev/null
+then
+    SHARED_FILTER_IN_USE=1
+fi
+
+if [ "$SHARED_FILTER_IN_USE" -eq 0 ]; then
+    echo "No other Apache polling marker found."
+    echo "Restoring exact AllTune2-installed shared CustomLog expression when present."
+
+    python3 <<'PY'
+from pathlib import Path
+
+generic = """CustomLog ${APACHE_LOG_DIR}/access.log combined "expr=!(reqenv('dontlog_app_polling') == '1' || (reqenv('dontlog_app_polling_200') == '1' && %{REQUEST_STATUS} == 200))" """
+generic = generic.rstrip()
+
+plain = 'CustomLog ${APACHE_LOG_DIR}/access.log combined'
+
+paths = set()
+
+for directory in (
+    Path("/etc/apache2/sites-available"),
+    Path("/etc/apache2/sites-enabled"),
+):
+    if not directory.exists():
+        continue
+
+    for item in directory.glob("*.conf"):
+        try:
+            path = item.resolve()
+        except Exception:
+            continue
+
+        if path.is_file():
+            paths.add(path)
+
+for path in sorted(paths):
+    try:
+        text = path.read_text()
+    except Exception:
+        continue
+
+    lines = text.splitlines(keepends=True)
+    changed = False
+    output = []
+
+    for line in lines:
+        ending = "\n" if line.endswith("\n") else ""
+        raw = line.rstrip("\r\n")
+        indent = raw[:len(raw) - len(raw.lstrip())]
+
+        if raw.strip() == generic:
+            output.append(indent + plain + ending)
+            changed = True
+        else:
+            output.append(line)
+
+    if changed:
+        path.write_text("".join(output))
+        print(f"Restored Apache CustomLog: {path}")
+PY
+else
+    echo "Another Apache polling marker is still present."
+    echo "Leaving the shared CustomLog expression in place."
+fi
+
+echo "Removing AllTune2 runtime files outside the application directory..."
+rm -f \
+    /run/alltune2-m17-ready \
+    /run/alltune2-m17-retune \
+    /run/alltune2-m17-retune-ack \
+    /tmp/alltune2-setup-command-output.log
+
+echo "Removing AllTune2 application directory..."
+rm -rf "$APP_DIR"
+
+echo "Validating Apache configuration..."
+
+if command -v apache2ctl >/dev/null 2>&1; then
+    if apache2ctl configtest; then
+        if command -v systemctl >/dev/null 2>&1 &&
+           systemctl is-active --quiet apache2.service; then
+            systemctl reload apache2.service
+        fi
+    else
+        echo
+        echo "ERROR: Apache configuration test failed."
+        echo "Apache was NOT reloaded."
+        echo "Review the Apache configuration before restarting Apache."
+        exit 1
+    fi
+fi
+
+echo
+echo "======================================"
+echo " AllTune2 uninstall complete"
+echo "======================================"
+echo
+echo "Removed:"
+echo "  /var/www/html/alltune2"
+echo "  AllTune2 sudoers rules"
+echo "  AllTune2 logrotate rules"
+echo "  AllTune2 Apache security/polling confs"
+echo "  AllTune2 runtime files"
+echo
+echo "Preserved:"
+echo "  ASL3"
+echo "  DVSwitch"
+echo "  Apache/PHP and other shared packages"
+echo "  Existing /var/backups/alltune2 backups"
+echo "  Shared Apache polling filter if another application still uses it"
+echo
+
+ALLTUNE2_UNINSTALL
