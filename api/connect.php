@@ -1053,7 +1053,7 @@ function clear_dmr_active_state(): void
 
 function is_managed_dvswitch_session_mode(string $mode): bool
 {
-    return in_array(normalize_mode($mode), ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN'], true);
+    return in_array(normalize_mode($mode), ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN', 'IPSC3'], true);
 }
 
 function set_managed_dvswitch_state(string $mode, string $target): void
@@ -1584,6 +1584,7 @@ if ($action === 'connect' && $mode === 'M17') {
     if ($hasRealMyNode && $hasRealDvSwitchNode) {
         enforce_m17_link_mode($myNode, $dvSwitchNode, $requestedLinkMode);
         $_SESSION['dvswitch_active_mode'] = $requestedLinkMode;
+        $_SESSION['dvswitch_autoloaded'] = true;
     }
 
     $_SESSION['selected_mode'] = 'M17';
@@ -1606,10 +1607,9 @@ if ($action === 'connect' && $mode === 'M17') {
 
 $m17Current = require_m17_status();
 if (m17d_status_running($m17Current)) {
-    if (
-        in_array($action, ['disconnect', 'disconnect_dvswitch', 'disconnect_all'], true)
-        && normalize_mode((string) ($_SESSION['selected_mode'] ?? '')) === 'M17'
-    ) {
+    $selectedM17 = normalize_mode((string) ($_SESSION['selected_mode'] ?? '')) === 'M17';
+
+    if ($action === 'disconnect' && $selectedM17) {
         $result = stop_m17_and_verify_recovery();
         clear_runtime_targets();
         $_SESSION['last_mode'] = '';
@@ -1617,6 +1617,21 @@ if (m17d_status_running($m17Current)) {
         $_SESSION['last_status'] = 'DISCONNECTED: M17';
         respond(session_payload($_SESSION['last_status'], ['m17d' => $result]));
     }
+
+    if ($action === 'disconnect_dvswitch') {
+        $result = stop_m17_and_verify_recovery();
+        clear_runtime_targets();
+        $_SESSION['last_mode'] = '';
+        $_SESSION['last_status'] = 'DISCONNECTED: M17';
+        respond(session_payload($_SESSION['last_status'], ['m17d' => $result]));
+    }
+
+    if (in_array($action, ['disconnect_all', 'private_node_lost_cleanup'], true)) {
+        stop_m17_and_verify_recovery();
+        clear_runtime_targets();
+        /* Continue into the common cleanup so direct links/state are also cleared. */
+    }
+
     if ($action === 'connect' && in_array($mode, ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN', 'IPSC3'], true)) {
         // M17 owns USRP 34001 directly. Its stop helper verifies complete
         // unlink of the configured private node and Analog_Bridge rebind before we start the normal
@@ -1631,7 +1646,7 @@ if (m17d_status_running($m17Current)) {
             pause_seconds(5.0);
         }
         // Continue into the established destination logic.
-    } elseif ($action === 'connect' || $action === 'private_node_lost_cleanup') {
+    } elseif ($action === 'connect') {
         respond(session_payload('ERROR: M17 HANDOFF ACTION UNSUPPORTED', ['ok' => false]), 409);
     }
 } elseif (
@@ -1760,12 +1775,25 @@ if ($action === 'connect' && $mode === 'IPSC3') {
 $ipsc3Current = require_ipsc3_status();
 
 if (ipsc3d_status_running($ipsc3Current)) {
-    if (in_array($action, ['disconnect', 'disconnect_dvswitch'], true)) {
+    if ($action === 'disconnect') {
         $result = stop_ipsc3_and_verify();
 
         clear_runtime_targets();
         $_SESSION['last_mode'] = '';
         $_SESSION['selected_mode'] = 'IPSC3';
+        $_SESSION['last_status'] = 'DISCONNECTED: IPSC3';
+
+        respond(session_payload(
+            $_SESSION['last_status'],
+            ['ipsc3d' => $result]
+        ));
+    }
+
+    if ($action === 'disconnect_dvswitch') {
+        $result = stop_ipsc3_and_verify();
+
+        clear_runtime_targets();
+        $_SESSION['last_mode'] = '';
         $_SESSION['last_status'] = 'DISCONNECTED: IPSC3';
 
         respond(session_payload(
@@ -1885,6 +1913,21 @@ if ($action === 'send_dtmf') {
 }
 
 if ($action === 'disconnect_all') {
+    /*
+     * Disconnect All must clear every backend family by actual runtime state,
+     * not by whichever dashboard mode happens to be selected. M17/IPSC3 may
+     * already have been stopped by their guarded blocks above.
+     */
+    $m17Now = require_m17_status();
+    if (m17d_status_running($m17Now)) {
+        stop_m17_and_verify_recovery();
+    }
+
+    $ipsc3Now = require_ipsc3_status();
+    if (ipsc3d_status_running($ipsc3Now)) {
+        stop_ipsc3_and_verify();
+    }
+
     if (bm_receive_is_active()) {
         bm_receive_stop();
         pause_seconds(0.5);
@@ -1893,6 +1936,12 @@ if ($action === 'disconnect_all') {
     if (tgifd_is_active()) {
         tgifd_stop();
         pause_seconds(0.5);
+    }
+
+    $managedModeForDisconnectAll = active_managed_dvswitch_mode();
+    if (in_array($managedModeForDisconnectAll, ['YSF', 'DSTAR', 'P25', 'NXDN'], true)) {
+        dvswitch_disconnect_mode($managedModeForDisconnectAll);
+        pause_seconds(1.0);
     }
 
     shell_run('sudo /usr/bin/systemctl restart asterisk.service');
@@ -2427,7 +2476,8 @@ if (!$hasRealMyNode) {
  * 3. Final stale-state cleanup to IDLE
  */
 
-$trackedAllstarNode = last_tracked_allstar_node($dvSwitchNode);
+$directDisconnectRequested = in_array($mode, ['ASL', 'ECHO'], true);
+$trackedAllstarNode = $directDisconnectRequested ? last_tracked_allstar_node($dvSwitchNode) : '';
 if ($trackedAllstarNode !== '') {
     if ($hasRealDvSwitchNode && $trackedAllstarNode === $dvSwitchNode) {
         untrack_allstar_link($trackedAllstarNode);

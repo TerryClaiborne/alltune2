@@ -120,6 +120,21 @@
         saveFavoriteIpsc3SlotRow: document.getElementById('save-favorite-ipsc3-slot-row'),
         saveFavoriteIpsc3SlotValue: document.getElementById('save-favorite-ipsc3-slot-value'),
         saveFavoriteMessage: document.getElementById('save-favorite-message'),
+        editFavoriteModal: document.getElementById('edit-favorite-modal'),
+        editFavoriteForm: document.getElementById('edit-favorite-form'),
+        editFavoriteClose: document.getElementById('edit-favorite-close'),
+        editFavoriteCancel: document.getElementById('edit-favorite-cancel'),
+        editFavoriteSubmit: document.getElementById('edit-favorite-submit'),
+        editFavoriteId: document.getElementById('edit-favorite-id'),
+        editFavoriteTarget: document.getElementById('edit-favorite-target'),
+        editFavoriteMode: document.getElementById('edit-favorite-mode'),
+        editFavoriteName: document.getElementById('edit-favorite-name'),
+        editFavoriteDescription: document.getElementById('edit-favorite-description'),
+        editFavoriteIpsc3ServerRow: document.getElementById('edit-favorite-ipsc3-server-row'),
+        editFavoriteIpsc3Server: document.getElementById('edit-favorite-ipsc3-server'),
+        editFavoriteIpsc3SlotRow: document.getElementById('edit-favorite-ipsc3-slot-row'),
+        editFavoriteIpsc3Slot: document.getElementById('edit-favorite-ipsc3-slot'),
+        editFavoriteMessage: document.getElementById('edit-favorite-message'),
     };
 
     function hasCoreElements() {
@@ -1154,9 +1169,9 @@
         }
 
         if (action === 'disconnect') {
-            // M17D owns the configured private DVSwitch node; its dedicated helper must perform teardown.
-            if (currentSelectedMode() === 'M17') return false;
-            return currentDirectConnectedNodeCount() > 0;
+            const selectedMode = normalizeMode(currentSelectedMode());
+            const directSelected = selectedMode === 'ASL' || selectedMode === 'ECHO';
+            return directSelected && currentDirectConnectedNodeCount() > 0;
         }
 
         return false;
@@ -1990,6 +2005,11 @@
             row.style.cursor = enabled ? 'pointer' : 'not-allowed';
             row.style.opacity = enabled ? '1' : '0.68';
 
+            row.querySelectorAll('.favorite-edit-button').forEach((button) => {
+                button.setAttribute('aria-disabled', enabled ? 'false' : 'true');
+                button.tabIndex = enabled ? 0 : -1;
+            });
+
             if (enabled) {
                 row.removeAttribute('title');
             } else {
@@ -2066,7 +2086,7 @@
                 P25: dataset.p25Configured === '1',
                 NXDN: dataset.nxdnConfigured === '1',
                 M17: dataset.m17Configured === '1',
-                IPSC3: true,
+                IPSC3: dataset.ipsc3Configured === '1',
             },
         };
     }
@@ -2551,8 +2571,8 @@
             },
             DSTAR: {
                 name: 'D-Star',
-                target: 'a reflector such as REF030EL',
-                extra: ' AllTune2 switches DVSwitch to D-Star and loads the configured private node automatically.',
+                target: 'a reflector such as REF030EL or XLX913XL (reflector + module + L)',
+                extra: ' The configured private node loads automatically.',
                 disconnect: 'Disconnect removes the current D-Star connection.',
             },
             P25: {
@@ -2691,6 +2711,7 @@
         }
 
         return JSON.stringify(items.map((item) => ({
+            id: String(item?.id ?? ''),
             target: String(item?.target ?? item?.tg ?? ''),
             mode: normalizeMode(item?.mode ?? 'BM'),
             name: String(item?.name ?? ''),
@@ -2756,13 +2777,20 @@
                     : favoriteModeLabel(mode)
             );
 
+            const favoriteId = String(item.id ?? '').trim();
+
             return `
-                <tr data-target="${target}" data-mode="${escapeHtml(mode)}" data-ipsc3-slot="${escapeHtml(ipsc3Slot)}" data-ipsc3-server="${escapeHtml(ipsc3Server)}">
+                <tr data-favorite-id="${escapeHtml(favoriteId)}" data-target="${target}" data-mode="${escapeHtml(mode)}" data-ipsc3-slot="${escapeHtml(ipsc3Slot)}" data-ipsc3-server="${escapeHtml(ipsc3Server)}">
                     <td class="favorite-target">${target}</td>
                     <td class="favorite-mode-cell"><span class="favorite-mode-badge"${modeTitle}>${modeDisplay}</span></td>
                     <td class="favorite-name">${name}</td>
                     <td class="favorite-description">${description}</td>
-                    <td class="favorite-action"><span class="load-button">Load</span></td>
+                    <td class="favorite-action">
+                        <span class="favorite-action-controls">
+                            <span class="load-button">Load</span>
+                            <button type="button" class="favorite-edit-button" data-edit-favorite-id="${escapeHtml(favoriteId)}" title="Edit this favorite">Edit</button>
+                        </span>
+                    </td>
                 </tr>
             `;
         });
@@ -4541,12 +4569,224 @@
         updateFavoritesResultCount(0, state.favoritesRaw.length);
     }
 
+    function setEditFavoriteMessage(message, type = '') {
+        if (!els.editFavoriteMessage) {
+            return;
+        }
+
+        els.editFavoriteMessage.textContent = String(message || '');
+        els.editFavoriteMessage.classList.toggle('error', type === 'error');
+        els.editFavoriteMessage.classList.toggle('success', type === 'success');
+    }
+
+    function syncEditFavoriteIpsc3Fields() {
+        const show = normalizeMode(els.editFavoriteMode?.value || '') === 'IPSC3';
+        if (els.editFavoriteIpsc3ServerRow) els.editFavoriteIpsc3ServerRow.hidden = !show;
+        if (els.editFavoriteIpsc3SlotRow) els.editFavoriteIpsc3SlotRow.hidden = !show;
+    }
+
+    function populateEditFavoriteModes(selectedMode) {
+        if (!els.editFavoriteMode) {
+            return;
+        }
+
+        const selected = normalizeMode(selectedMode || 'BM');
+        const sourceOptions = Array.from(els.modeSelect?.options || []);
+        const values = new Set();
+        els.editFavoriteMode.innerHTML = '';
+
+        sourceOptions.forEach((option) => {
+            const normalized = normalizeMode(option.value || '');
+            if (normalized === '' || values.has(normalized)) {
+                return;
+            }
+
+            values.add(normalized);
+            const clone = document.createElement('option');
+            clone.value = normalized;
+            clone.textContent = option.textContent || favoriteModeLabel(normalized);
+            els.editFavoriteMode.appendChild(clone);
+        });
+
+        if (!values.has(selected)) {
+            const option = document.createElement('option');
+            option.value = selected;
+            option.textContent = favoriteModeLabel(selected);
+            els.editFavoriteMode.appendChild(option);
+        }
+
+        els.editFavoriteMode.value = selected;
+    }
+
+    function openEditFavoriteModal(favoriteId) {
+        if (!els.editFavoriteModal) {
+            return;
+        }
+
+        if (!authAllowsActions()) {
+            setSystemStatus(loginRequiredMessage());
+            return;
+        }
+
+        const id = String(favoriteId || '').trim();
+        if (id === '') {
+            setSystemStatus('ERROR: FAVORITE ID NOT AVAILABLE');
+            return;
+        }
+
+        const favorite = state.favoritesRaw.find((item) => String(item?.id ?? '').trim() === id);
+        if (!favorite) {
+            setSystemStatus('ERROR: FAVORITE NO LONGER EXISTS');
+            return;
+        }
+
+        const mode = normalizeMode(favorite.mode ?? 'BM');
+        els.editFavoriteId.value = id;
+        els.editFavoriteTarget.value = String(favorite.target ?? favorite.tg ?? '').trim();
+        populateEditFavoriteModes(mode);
+        els.editFavoriteName.value = String(favorite.name ?? '');
+        els.editFavoriteDescription.value = String(favorite.description ?? favorite.desc ?? '');
+        els.editFavoriteIpsc3Server.value = String(favorite.ipsc3_server ?? 'us').toLowerCase();
+        els.editFavoriteIpsc3Slot.value = String(favorite.ipsc3_slot ?? '1') === '2' ? '2' : '1';
+        syncEditFavoriteIpsc3Fields();
+        setEditFavoriteMessage('');
+
+        els.editFavoriteModal.hidden = false;
+        els.editFavoriteModal.setAttribute('aria-hidden', 'false');
+        requestAnimationFrame(() => {
+            els.editFavoriteTarget.focus();
+            els.editFavoriteTarget.select();
+        });
+    }
+
+    function closeEditFavoriteModal() {
+        if (!els.editFavoriteModal) {
+            return;
+        }
+
+        els.editFavoriteModal.hidden = true;
+        els.editFavoriteModal.setAttribute('aria-hidden', 'true');
+        setEditFavoriteMessage('');
+    }
+
+    async function submitEditFavorite() {
+        if (!els.editFavoriteSubmit) {
+            return;
+        }
+
+        const id = String(els.editFavoriteId?.value || '').trim();
+        const target = String(els.editFavoriteTarget?.value || '').trim();
+        const mode = normalizeMode(els.editFavoriteMode?.value || 'BM');
+        const name = String(els.editFavoriteName?.value || '').trim();
+        const description = String(els.editFavoriteDescription?.value || '').trim();
+        const ipsc3Server = mode === 'IPSC3'
+            ? String(els.editFavoriteIpsc3Server?.value || 'us').trim().toLowerCase()
+            : '';
+        const ipsc3Slot = mode === 'IPSC3'
+            ? (String(els.editFavoriteIpsc3Slot?.value || '1') === '2' ? '2' : '1')
+            : '';
+
+        if (id === '') {
+            setEditFavoriteMessage('Selected favorite no longer exists. Refresh and try again.', 'error');
+            return;
+        }
+
+        if (target === '') {
+            setEditFavoriteMessage('TG / node / target is required.', 'error');
+            return;
+        }
+
+        els.editFavoriteSubmit.disabled = true;
+        setEditFavoriteMessage('Saving changes...');
+
+        try {
+            const body = new URLSearchParams();
+            body.set('action', 'save');
+            body.set('edit_id', id);
+            body.set('target', target);
+            body.set('mode', mode);
+            body.set('name', name);
+            body.set('description', description);
+            body.set('ipsc3_server', ipsc3Server);
+            body.set('ipsc3_slot', ipsc3Slot);
+
+            const payload = await requestJson(state.endpoints.favorites, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'},
+                body,
+            });
+
+            if (!payload || payload.ok !== true) {
+                throw new Error(payload?.message || 'Favorite update failed.');
+            }
+
+            if (Array.isArray(payload.favorites)) {
+                state.favoritesSignature = '';
+                renderFavorites(payload.favorites, {force: true});
+            } else {
+                await loadStatus();
+            }
+
+            setEditFavoriteMessage(payload.message || 'Favorite updated.', 'success');
+            window.setTimeout(closeEditFavoriteModal, 350);
+        } catch (error) {
+            console.error(error);
+            const message = error?.payload?.auth_required
+                ? loginRequiredMessage()
+                : (error.message || 'Unable to update favorite.');
+            setEditFavoriteMessage(message, 'error');
+        } finally {
+            els.editFavoriteSubmit.disabled = false;
+        }
+    }
+
+    function wireEditFavoriteModal() {
+        if (!els.editFavoriteModal) {
+            return;
+        }
+
+        els.editFavoriteMode?.addEventListener('change', syncEditFavoriteIpsc3Fields);
+        els.editFavoriteForm?.addEventListener('submit', (event) => {
+            event.preventDefault();
+            submitEditFavorite();
+        });
+        els.editFavoriteClose?.addEventListener('click', closeEditFavoriteModal);
+        els.editFavoriteCancel?.addEventListener('click', closeEditFavoriteModal);
+        els.editFavoriteModal.addEventListener('click', (event) => {
+            if (event.target === els.editFavoriteModal) {
+                closeEditFavoriteModal();
+            }
+        });
+        document.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && !els.editFavoriteModal.hidden) {
+                closeEditFavoriteModal();
+            }
+        });
+    }
+
     function wireFavoritesLoad() {
         if (!els.favoritesBody || !els.targetInput || !els.modeSelect) {
             return;
         }
 
         els.favoritesBody.addEventListener('click', (event) => {
+            const editButton = event.target.closest('.favorite-edit-button');
+            if (editButton) {
+                event.preventDefault();
+                event.stopPropagation();
+
+                if (!authAllowsActions()) {
+                    setSystemStatus(loginRequiredMessage());
+                    updateActivityValue('Current Status', loginRequiredMessage());
+                    updateButtonsFromStatus(currentStatusText());
+                    updateDashboardFavoritesWriteState();
+                    return;
+                }
+
+                openEditFavoriteModal(editButton.getAttribute('data-edit-favorite-id') || '');
+                return;
+            }
+
             const row = event.target.closest('tr[data-target][data-mode]');
             if (!row) {
                 return;
@@ -5122,6 +5362,7 @@
         wireFavoritesControls();
         wireFavoritesLoad();
         wireSaveFavoriteModal();
+        wireEditFavoriteModal();
         loadAudioAlertsPreference();
         if (els.autoloadCheckbox) {
             state.manualAutoloadPreference = !!els.autoloadCheckbox.checked;

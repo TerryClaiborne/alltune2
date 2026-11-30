@@ -187,6 +187,7 @@ $target = clean_favorite_field((string) ($_POST['target'] ?? ''), 96);
 $mode = normalize_mode((string) ($_POST['mode'] ?? 'BM'));
 $name = clean_favorite_field((string) ($_POST['name'] ?? ''), 96);
 $description = clean_favorite_field((string) ($_POST['description'] ?? ''), 180);
+$editId = trim((string) ($_POST['edit_id'] ?? ''));
 $ipsc3Slot = $mode === 'IPSC3'
     ? trim((string) ($_POST['ipsc3_slot'] ?? '1'))
     : '';
@@ -196,7 +197,7 @@ $ipsc3Server = $mode === 'IPSC3'
     : '';
 
 if ($mode === 'IPSC3' && !in_array($ipsc3Server, ['us', 'vk', 'freedmr_uk', 'uk', 'nz'], true)) {
-    respond(['ok' => false, 'message' => 'Invalid IPSC3 server.'], 422);
+    respond_json(['ok' => false, 'message' => 'Invalid IPSC3 server.'], 422);
 }
 
 if ($mode === 'IPSC3' && !in_array($ipsc3Slot, ['1', '2'], true)) {
@@ -228,18 +229,12 @@ $savedFavorite = [
     'ipsc3_server' => $ipsc3Server,
 ];
 
-foreach ($favorites as $index => &$favorite) {
-    if (
-        trim((string) ($favorite['target'] ?? '')) === $target
-        && normalize_mode((string) ($favorite['mode'] ?? 'BM')) === $mode
-        && (
-            $mode !== 'IPSC3'
-            || (
-                (string) ($favorite['ipsc3_slot'] ?? '1') === $ipsc3Slot
-                && (string) ($favorite['ipsc3_server'] ?? 'us') === $ipsc3Server
-            )
-        )
-    ) {
+if ($editId !== '') {
+    foreach ($favorites as $index => &$favorite) {
+        if ((string) ($favorite['id'] ?? '') !== $editId) {
+            continue;
+        }
+
         $favorite['target'] = $target;
         $favorite['name'] = $name;
         $favorite['description'] = $description;
@@ -251,12 +246,45 @@ foreach ($favorites as $index => &$favorite) {
         $updated = true;
         break;
     }
-}
-unset($favorite);
+    unset($favorite);
 
-if (!$updated) {
-    $savedFavorite['id'] = (string) count($favorites);
-    $favorites[] = $savedFavorite;
+    if (!$updated) {
+        respond_json([
+            'ok' => false,
+            'message' => 'Selected favorite no longer exists. Refresh and try again.',
+        ], 409);
+    }
+} else {
+    foreach ($favorites as $index => &$favorite) {
+        if (
+            trim((string) ($favorite['target'] ?? '')) === $target
+            && normalize_mode((string) ($favorite['mode'] ?? 'BM')) === $mode
+            && (
+                $mode !== 'IPSC3'
+                || (
+                    (string) ($favorite['ipsc3_slot'] ?? '1') === $ipsc3Slot
+                    && (string) ($favorite['ipsc3_server'] ?? 'us') === $ipsc3Server
+                )
+            )
+        ) {
+            $favorite['target'] = $target;
+            $favorite['name'] = $name;
+            $favorite['description'] = $description;
+            $favorite['mode'] = $mode;
+            $favorite['ipsc3_slot'] = $ipsc3Slot;
+            $favorite['ipsc3_server'] = $ipsc3Server;
+            $favorite['id'] = (string) $index;
+            $savedFavorite = $favorite;
+            $updated = true;
+            break;
+        }
+    }
+    unset($favorite);
+
+    if (!$updated) {
+        $savedFavorite['id'] = (string) count($favorites);
+        $favorites[] = $savedFavorite;
+    }
 }
 
 if (!save_favorites_file($favoritesPath, $favorites)) {

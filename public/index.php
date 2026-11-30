@@ -701,7 +701,7 @@ $activityLines[] = [
                     </table>
                 </div>
                 <div class="favorites-note">
-                    Shared favorites for BM, TGIF, YSF, D-Star, P25, NXDN, AllStar, and EchoLink.
+                    Shared favorites for BM, TGIF, IPSC3, YSF, D-Star, P25, NXDN, M17, AllStar, and EchoLink.
                 </div>
             </div>
         </article>
@@ -773,6 +773,60 @@ $activityLines[] = [
         </div>
     </div>
 
+
+    <div class="favorite-modal-backdrop" id="edit-favorite-modal" hidden aria-hidden="true">
+        <div class="favorite-modal-card favorite-edit-modal-card" role="dialog" aria-modal="true" aria-labelledby="edit-favorite-title">
+            <button type="button" class="favorite-modal-close" id="edit-favorite-close" aria-label="Close Edit Favorite">×</button>
+            <h2 id="edit-favorite-title">Edit Favorite</h2>
+            <p class="favorite-modal-help">Edit this saved Favorite. You can change any field, including the network and target. Save replaces this exact Favorite; it does not create a new one. To add a new Favorite, use the Favorites page. Cancel leaves it unchanged.</p>
+
+            <form id="edit-favorite-form" class="favorite-modal-form">
+                <input type="hidden" id="edit-favorite-id" value="">
+
+                <div class="favorite-edit-grid">
+                    <label for="edit-favorite-target">TG / Node / Target
+                        <input type="text" id="edit-favorite-target" maxlength="96" autocomplete="off" required>
+                    </label>
+
+                    <label for="edit-favorite-mode">Network / Mode
+                        <select id="edit-favorite-mode" required></select>
+                    </label>
+
+                    <label for="edit-favorite-name">Station Name
+                        <input type="text" id="edit-favorite-name" maxlength="96" autocomplete="off">
+                    </label>
+
+                    <label for="edit-favorite-description">Description
+                        <input type="text" id="edit-favorite-description" maxlength="180" autocomplete="off">
+                    </label>
+
+                    <label for="edit-favorite-ipsc3-server" id="edit-favorite-ipsc3-server-row" hidden>IPSC3 Server
+                        <select id="edit-favorite-ipsc3-server">
+                            <option value="us">United States</option>
+                            <option value="vk">VKDMR Australia</option>
+                            <option value="freedmr_uk">FreeDMR UK</option>
+                            <option value="uk">United Kingdom</option>
+                            <option value="nz">New Zealand</option>
+                        </select>
+                    </label>
+
+                    <label for="edit-favorite-ipsc3-slot" id="edit-favorite-ipsc3-slot-row" hidden>Timeslot
+                        <select id="edit-favorite-ipsc3-slot">
+                            <option value="1">TS1</option>
+                            <option value="2">TS2</option>
+                        </select>
+                    </label>
+                </div>
+
+                <div class="favorite-modal-message" id="edit-favorite-message" aria-live="polite"></div>
+
+                <div class="favorite-modal-actions">
+                    <button type="button" class="favorite-modal-cancel" id="edit-favorite-cancel">Cancel</button>
+                    <button type="submit" class="favorite-modal-save" id="edit-favorite-submit">Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
 
 <script>
 window.ALLTUNE2_AUTH = {

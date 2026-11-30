@@ -359,6 +359,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$authCanWrite) {
 
         if ($mode === 'IPSC3' && !in_array($ipsc3Server, ['us', 'vk', 'freedmr_uk', 'uk', 'nz'], true)) {
             $message = 'Invalid IPSC3 server.';
+            $messageType = 'error';
         } elseif ($mode === 'IPSC3' && !in_array($ipsc3Slot, ['1', '2'], true)) {
             $message = 'IPSC3 timeslot must be 1 or 2.';
             $messageType = 'error';
@@ -391,9 +392,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$authCanWrite) {
                     }
                 }
                 unset($favorite);
-            }
 
-            if (!$updated) {
+                if (!$updated) {
+                    $message = 'Selected favorite no longer exists. Refresh the page and try again.';
+                    $messageType = 'error';
+                }
+            } else {
                 $favorites[] = [
                     'id' => (string) count($favorites),
                     'target' => $target,
@@ -405,13 +409,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$authCanWrite) {
                 ];
             }
 
-            if (save_favorites($favoritesPath, $favorites)) {
-                header('Location: /alltune2/public/favorites.php?saved=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
-                exit;
-            }
+            if ($editId === '' || $updated) {
+                if (save_favorites($favoritesPath, $favorites)) {
+                    header('Location: /alltune2/public/favorites.php?saved=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
+                    exit;
+                }
 
-            $message = 'Unable to save favorites.txt.';
-            $messageType = 'error';
+                $message = 'Unable to save favorites.txt.';
+                $messageType = 'error';
+            }
         }
     }
 

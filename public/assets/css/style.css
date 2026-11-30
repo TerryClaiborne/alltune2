@@ -921,7 +921,7 @@ select.control {
 
 .favorites-table th:nth-child(5),
 .favorites-table td:nth-child(5) {
-    width: 76px;
+    width: 132px;
     text-align: center;
 }
 
@@ -1135,6 +1135,183 @@ select.control {
     font-weight: 800;
     letter-spacing: 0.03em;
     text-transform: uppercase;
+}
+
+.favorite-action-controls {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+}
+
+.favorite-edit-button {
+    appearance: none;
+    font-family: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 56px;
+    min-height: 26px;
+    padding: 0 9px;
+    border: 1px solid rgba(255, 190, 0, 0.88);
+    border-radius: 7px;
+    background: rgba(255, 190, 0, 0.22);
+    color: #ffe59a;
+    font-size: 0.65rem;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+    line-height: 1;
+    text-decoration: none;
+    text-transform: uppercase;
+}
+
+.favorite-edit-button:hover,
+.favorite-edit-button:focus-visible {
+    background: rgba(255, 190, 0, 0.34);
+    color: #fff2c4;
+}
+
+.favorite-edit-button:focus-visible {
+    outline: 2px solid rgba(255, 213, 90, 0.95);
+    outline-offset: 2px;
+}
+
+.favorite-edit-button[aria-disabled="true"] {
+    pointer-events: none;
+}
+
+
+.favorite-edit-modal-card {
+    width: min(760px, calc(100vw - 32px));
+}
+
+.favorite-edit-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.favorite-edit-grid label {
+    display: grid;
+    gap: 6px;
+    font-size: 0.78rem;
+    font-weight: 700;
+}
+
+.favorite-edit-grid label[hidden] {
+    display: none !important;
+}
+
+.favorite-edit-grid input,
+.favorite-edit-grid select {
+    width: 100%;
+    min-height: 38px;
+    box-sizing: border-box;
+}
+
+.favorite-edit-grid label:nth-child(4) {
+    grid-column: 1 / -1;
+}
+
+@media (max-width: 700px) {
+    .favorite-edit-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .favorite-edit-grid label:nth-child(4) {
+        grid-column: auto;
+    }
+}
+
+html[data-theme="light"] .favorite-edit-button {
+    border-color: #a46f00;
+    background: #fff0bd;
+    color: #6f4a00;
+}
+
+html[data-theme="light"] .favorite-edit-button:hover,
+html[data-theme="light"] .favorite-edit-button:focus-visible {
+    background: #ffe29a;
+    color: #4d3300;
+}
+
+/* Dashboard Favorite editor follows the active AllTune2 theme. */
+.favorite-edit-modal-card {
+    border-color: var(--border-main);
+    background: var(--bg-panel);
+    box-shadow: var(--shadow);
+    color: var(--text-main);
+}
+
+.favorite-edit-modal-card h2 {
+    color: var(--text-main);
+}
+
+.favorite-edit-modal-card .favorite-modal-help {
+    color: var(--text-soft);
+}
+
+.favorite-edit-modal-card .favorite-modal-close {
+    color: var(--text-dim);
+}
+
+.favorite-edit-modal-card .favorite-modal-close:hover,
+.favorite-edit-modal-card .favorite-modal-close:focus-visible {
+    color: var(--text-main);
+    background: var(--bg-button-muted);
+}
+
+.favorite-edit-modal-card .favorite-edit-grid label {
+    color: var(--text-soft);
+}
+
+.favorite-edit-modal-card .favorite-edit-grid input,
+.favorite-edit-modal-card .favorite-edit-grid select {
+    border: 1px solid var(--border-main);
+    background: var(--bg-input);
+    color: var(--text-main);
+    border-radius: 10px;
+    padding: 0 10px;
+    outline: none;
+}
+
+.favorite-edit-modal-card .favorite-edit-grid input:focus,
+.favorite-edit-modal-card .favorite-edit-grid select:focus {
+    border-color: var(--border-button);
+    box-shadow: 0 0 0 3px rgba(74, 157, 255, 0.14);
+}
+
+.favorite-edit-modal-card .favorite-modal-message {
+    color: var(--text-dim);
+}
+
+.favorite-edit-modal-card .favorite-modal-cancel {
+    border-color: var(--border-main);
+    background: var(--bg-button-muted);
+    color: var(--text-main);
+}
+
+.favorite-edit-modal-card .favorite-modal-cancel:hover,
+.favorite-edit-modal-card .favorite-modal-cancel:focus-visible {
+    background: var(--bg-button-muted-hover);
+}
+
+.favorite-edit-modal-card .favorite-modal-save {
+    border-color: var(--border-button);
+    background: var(--bg-button);
+    color: #ffffff;
+    box-shadow: none;
+}
+
+.favorite-edit-modal-card .favorite-modal-save:hover,
+.favorite-edit-modal-card .favorite-modal-save:focus-visible {
+    background: var(--bg-button-hover);
+}
+
+html[data-theme="light"] #edit-favorite-modal.favorite-modal-backdrop {
+    background: rgba(26, 49, 71, 0.30);
 }
 
 html[data-theme="light"] .favorites-network-line .shared-label { color: #ffffff; }

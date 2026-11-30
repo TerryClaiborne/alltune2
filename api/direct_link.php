@@ -246,6 +246,25 @@ function pause_seconds(float $seconds): void
     usleep((int) round($seconds * 1000000));
 }
 
+function wait_allstar_link_established(string $node, string $remoteNode, float $timeoutSeconds = 8.0): bool
+{
+    $deadline = microtime(true) + $timeoutSeconds;
+
+    do {
+        $lstats = asterisk_cli("rpt lstats {$node}");
+        foreach (preg_split('/\R/', $lstats) ?: [] as $line) {
+            $parts = preg_split('/\s+/', trim((string) $line)) ?: [];
+            if (($parts[0] ?? '') === $remoteNode && in_array('ESTABLISHED', $parts, true)) {
+                return true;
+            }
+        }
+
+        pause_seconds(0.2);
+    } while (microtime(true) < $deadline);
+
+    return false;
+}
+
 function echolink_module_info(): string
 {
     return shell_run('/usr/bin/timeout 5 sudo /usr/sbin/asterisk -rx ' . escapeshellarg('module show like echolink'));
@@ -625,6 +644,9 @@ $selectedLiveClient = trim((string) ($request['selected_client'] ?? $request['se
 $selectedIaxChannel = trim((string) ($request['selected_channel'] ?? $request['selected_iax_channel'] ?? ''));
 $selectedIaxRowNode = trim((string) ($request['selected_row_node'] ?? ''));
 $requestedLinkMode = strtolower(trim((string) ($request['link_mode'] ?? '')));
+$requestedConnectLinkMode = normalize_autoload_dvswitch_mode(
+    (string) ($request['autoload_dvswitch_mode'] ?? $request['link_mode'] ?? $_SESSION['autoload_dvswitch_mode'] ?? 'transceive')
+);
 $mode = normalize_mode((string) ($request['mode'] ?? ($_SESSION['selected_mode'] ?? 'ASL')));
 $uiMode = normalize_direct_ui_mode((string) ($request['ui_mode'] ?? $mode));
 
@@ -707,6 +729,7 @@ if ($action === 'switch_mode') {
         }
     } else {
         asterisk_ilink_connect($myNode, $selectedNode, $requestedLinkMode);
+        pause_seconds(0.5);
     }
 
     track_allstar_link($selectedNode, $requestedLinkMode, $selectedUiMode);
@@ -802,8 +825,13 @@ if ($action === 'connect') {
         echolink_ensure_module_loaded();
     }
 
-    asterisk_ilink_connect($myNode, $digitsOnlyTarget, $autoloadDvSwitchMode);
-    track_allstar_link($digitsOnlyTarget, $autoloadDvSwitchMode, $uiMode);
+    asterisk_ilink_connect($myNode, $digitsOnlyTarget, $requestedConnectLinkMode);
+    if ($uiMode !== 'ECHO' && !wait_allstar_link_established($myNode, $digitsOnlyTarget)) {
+        $_SESSION['last_status'] = 'ERROR: ALLSTAR NODE DID NOT ESTABLISH';
+        respond(direct_payload($_SESSION['last_status'], $hasRealDvSwitchNode ? $dvSwitchNode : ''), 404);
+    }
+    track_allstar_link($digitsOnlyTarget, $requestedConnectLinkMode, $uiMode);
+    $_SESSION['autoload_dvswitch_mode'] = $requestedConnectLinkMode;
 
     $_SESSION['selected_mode'] = $uiMode;
     $_SESSION['last_mode'] = $uiMode;

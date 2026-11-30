@@ -234,7 +234,7 @@ function load_favorites_file(string $path): array
 
     $favorites = [];
 
-    foreach ($lines as $line) {
+    foreach ($lines as $index => $line) {
         $parts = explode('|', $line);
 
         $target = trim((string) ($parts[0] ?? ''));
@@ -253,6 +253,7 @@ function load_favorites_file(string $path): array
         }
 
         $favorites[] = [
+            'id' => (string) $index,
             'target' => $target,
             'tg' => $target,
             'name' => $name,
@@ -1314,13 +1315,16 @@ $helperPreferredMode = normalize_mode(
         ? $dmrActiveNetwork
         : ($managedDvSwitchMode !== '' ? $managedDvSwitchMode : $lastMode)
 );
-$helperPreferredKey = match ($helperPreferredMode) {
-    'BM' => 'bm',
-    'TGIF' => 'tgif',
-    'M17' => 'm17',
-    'IPSC3' => 'ipsc3',
-    default => '',
-};
+$m17PriorityCache = StatusHelperCache::data('m17');
+$helperPreferredKey = !empty($m17PriorityCache['active']) || !empty($m17PriorityCache['running'])
+    ? 'm17'
+    : match ($helperPreferredMode) {
+        'BM' => 'bm',
+        'TGIF' => 'tgif',
+        'M17' => 'm17',
+        'IPSC3' => 'ipsc3',
+        default => '',
+    };
 
 // All session-backed UI state has now been read. Release the lock before
 // Asterisk, AMI, log, Favorites, and any background cache scheduling so
@@ -1581,17 +1585,25 @@ if ($privateNodeLinked && $managedDvSwitchMode === '' && empty($m17Helper['activ
         }
     }
 }
+$m17ActiveForPrivateLink = !empty($m17Helper['active']);
+if ($m17ActiveForPrivateLink) {
+    $dvswitchLinkActive = true;
+}
+
 $privateNodeLinkLost = $privateNodeLinkChecked
     && microtime(true) >= (float) ($_SESSION['private_node_grace_until'] ?? 0)
     && !$privateNodeLinked
-    && managed_session_needs_configured_private_node(
-        $managedDvSwitchMode,
-        $dmrNetwork,
-        $dmrActiveNetwork,
-        $dmrReady,
-        $dvswitchLinkActive,
-        $bmReceive,
-        $tgifd
+    && (
+        $m17ActiveForPrivateLink
+        || managed_session_needs_configured_private_node(
+            $managedDvSwitchMode,
+            $dmrNetwork,
+            $dmrActiveNetwork,
+            $dmrReady,
+            $dvswitchLinkActive,
+            $bmReceive,
+            $tgifd
+        )
     );
 
 if ($allstarConnectedNodes !== []) {
