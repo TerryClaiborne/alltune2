@@ -1342,31 +1342,33 @@ $bmFallbackActive = $dmrActiveNetwork === 'BM'
 $bmFallbackTarget = $dmrActiveTarget !== ''
     ? $dmrActiveTarget
     : ($managedDvSwitchMode === 'BM' ? $managedDvSwitchTarget : '');
+$bmDefaults = [
+    'available' => is_file('/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh'),
+    'ok' => $bmFallbackActive,
+    'active' => $bmFallbackActive,
+    'target' => $bmFallbackTarget,
+    'message' => '',
+    'stfu_running' => $bmFallbackActive,
+    'bmtd_running' => $bmFallbackActive,
+    'mmdvm_bridge' => '',
+    'pid' => '',
+    'version' => '',
+    'raw_output' => '',
+];
 $bmReceive = session_may_have_bm_runtime($selectedMode, $lastMode, $dmrNetwork, $dmrActiveNetwork, $lastStatus)
-    ? (StatusHelperCache::data('bm') ?? [
-        'available' => is_file('/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh'),
-        'ok' => $bmFallbackActive,
-        'active' => $bmFallbackActive,
-        'target' => $bmFallbackTarget,
-        'message' => '',
-        'stfu_running' => $bmFallbackActive,
-        'mmdvm_bridge' => '',
-        'pid' => '',
-        'version' => '',
-        'raw_output' => '',
-    ])
-    : [
+    ? array_replace($bmDefaults, StatusHelperCache::data('bm') ?? [])
+    : array_replace($bmDefaults, [
         'available' => false,
         'ok' => false,
         'active' => false,
         'target' => '',
         'message' => '',
         'stfu_running' => false,
-        'mmdvm_bridge' => '',
-        'pid' => '',
-        'version' => '',
-        'raw_output' => '',
-    ];
+        'bmtd_running' => false,
+    ]);
+if (!array_key_exists('stfu_running', StatusHelperCache::data('bm') ?? []) && array_key_exists('bmtd_running', $bmReceive)) {
+    $bmReceive['stfu_running'] = !empty($bmReceive['bmtd_running']);
+}
 
 $tgifFallbackActive = $dmrActiveNetwork === 'TGIF'
     || ($dmrNetwork === 'TGIF' && $dmrReady)
@@ -1374,7 +1376,7 @@ $tgifFallbackActive = $dmrActiveNetwork === 'TGIF'
 $tgifFallbackTarget = $dmrActiveTarget !== ''
     ? $dmrActiveTarget
     : ($managedDvSwitchMode === 'TGIF' ? $managedDvSwitchTarget : '');
-$tgifd = StatusHelperCache::data('tgif') ?? [
+$tgifDefaults = [
     'available' => is_file(dirname(__DIR__) . '/tgif/alltune2-tgifd-helper.sh'),
     'ok' => $tgifFallbackActive,
     'active' => $tgifFallbackActive,
@@ -1387,6 +1389,7 @@ $tgifd = StatusHelperCache::data('tgif') ?? [
     'version' => '',
     'raw_output' => '',
 ];
+$tgifd = array_replace($tgifDefaults, StatusHelperCache::data('tgif') ?? []);
 
 $m17FallbackActive = $lastMode === 'M17';
 $m17Helper = StatusHelperCache::data('m17') ?? [
