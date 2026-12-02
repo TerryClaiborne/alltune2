@@ -4,7 +4,7 @@
 
 AllTune2 is a browser-based radio control center for **Debian 13 (ASL3)** on **ARM64/aarch64** (including compatible Raspberry Pi systems) and **AMD64/x86_64**. It lets you manage BrandMeister, TGIF, M17, IPSC3, YSF, D-Star, P25, NXDN, AllStarLink, and EchoLink from one place, with saved Favorites, Live Status, spoken audio alerts, and Local Monitor / Transceive controls.
 
-**AllTune2 does not replace AllStarLink, Asterisk, Analog_Bridge, or your existing DVSwitch installation.** BrandMeister uses the native **BMTD** backend, TGIF uses the native **TGIFD** backend, M17 uses the native **M17D** backend, and IPSC3 uses the native **IPSC3D** backend. These paths do not use STFU, HBLink, or the old MMDVM_Bridge DMR sections. YSF, D-Star, P25, and NXDN still depend on your already-working DVSwitch / MMDVM_Bridge setup.
+**AllTune2 does not replace AllStarLink, Asterisk, or your existing DVSwitch installation.** BrandMeister uses the native **BMTD** backend, TGIF uses the native **TGIFD** backend, M17 uses the native **M17D** backend, and IPSC3 uses the native **IPSC3D** backend. **BMTD, TGIFD, and IPSC3D use the native vocoder/audio path and do not use MMDVM_Bridge, Analog_Bridge, or md380-emu for their DMR audio.** YSF, D-Star, P25, and NXDN still depend on your already-working DVSwitch / MMDVM_Bridge setup.
 
 <p align="center"><a href="screenshot.png"><img src="screenshot.png" alt="AllTune2 dark dashboard" width="850"></a></p>
 <p align="center"><em>Dark dashboard</em></p>
@@ -15,7 +15,7 @@ AllTune2 is a browser-based radio control center for **Debian 13 (ASL3)** on **A
 ## Requirements
 
 - A working **AllStarLink 3** node and a configured private digital-audio node.
-- **Analog_Bridge** running with a working local audio path.
+- A working local AllStar/Asterisk audio path. **Analog_Bridge is still used by legacy DVSwitch modes such as YSF, D-Star, P25, and NXDN, but it is not used for BMTD/TGIFD/IPSC3D native DMR audio.**
 - Apache and PHP for the web dashboard.
 - For **YSF, D-Star, P25, and NXDN**, the underlying DVSwitch/MMDVM_Bridge modes must already work before you enable them in AllTune2.
 - Correct BrandMeister, TGIF, and/or IPSC3 credentials for the networks you use.
@@ -33,7 +33,7 @@ cd /var/www/html/alltune2
 sudo ./setup_alltune2.sh
 ```
 
-The installer detects architecture, selects the matching BMTD/TGIFD/M17D/IPSC3D binaries, installs required runtime packages such as Codec2 for M17D, creates missing local config files from examples (preserving any that already exist), sets helper permissions and sudoers rules, configures Apache protections, and runs basic runtime checks. It may take longer on slower hardware such as a Raspberry Pi 3.
+The installer detects architecture and selects the matching bundled BMTD/TGIFD/M17D/IPSC3D binaries. The required native backend support is included with AllTune2. Setup creates missing local config files from examples, migrates supported older backend configs without replacing private credentials or custom values, preserves existing Favorites on updates, sets helper permissions and sudoers rules, configures Apache protections and polling-log filtering, and runs runtime checks. It may take longer on slower hardware such as a Raspberry Pi 3.
 
 After setup, review and edit the live configuration files listed below before connecting.
 
@@ -47,6 +47,8 @@ sudo git pull origin main
 ```
 
 If the update includes backend binaries, helpers, installer changes, Apache rules, permissions, or sudoers, run setup afterward:
+
+**Update preservation:** A normal update must preserve `config.ini`, the live backend `.ini` files, private credentials, custom audio/AGC values, and `data/favorites.txt`. Setup may migrate supported older backend config schemas, but it must not reset private values or personal Favorites.
 
 ```bash
 cd /var/www/html/alltune2
@@ -70,10 +72,10 @@ Live configuration lives under `/var/www/html/alltune2`. Replace the example val
 | File | Purpose | Example file |
 |---|---|---|
 | `config.ini` | Main node, private digital node, optional networks, web login | `config.ini.example` |
-| `bmtd/config/bmtd.ini` | BrandMeister credentials, BMTD identity, TLV ports | `bmtd/config/bmtd.ini.example` |
-| `tgif/config/tgifd.ini` | TGIF security key, TGIFD identity, TLV ports | `tgif/config/tgifd.ini.example` |
-| `m17d/config/m17d.ini` | M17D identity, private-node settings, USRP ports, audio/runtime paths | `m17d/config/m17d.ini.example` |
-| `ipsc3/config/ipsc3d.ini` | IPSC3 credentials, IPSC3D identity, server selection, TLV/private-node settings | `ipsc3/config/ipsc3d.ini.example` |
+| `bmtd/config/bmtd.ini` | BrandMeister credentials, identity, private-node settings, native audio/AGC | `bmtd/config/bmtd.ini.example` |
+| `tgif/config/tgifd.ini` | TGIF security key, identity, private-node settings, native audio/AGC | `tgif/config/tgifd.ini.example` |
+| `m17d/config/m17d.ini` | M17D identity, private-node settings, native audio/AGC, logging | `m17d/config/m17d.ini.example` |
+| `ipsc3/config/ipsc3d.ini` | IPSC3 credentials, identity, server selection, private-node settings, native audio/AGC | `ipsc3/config/ipsc3d.ini.example` |
 
 ### 1. Main settings — `config.ini`
 
@@ -105,6 +107,12 @@ ALLTUNE2_ADMIN_PASSWORD_HASH=""
 
 Enable D-Star, P25, or NXDN only after those modes already work on your base system.
 
+### Native audio and AGC
+
+BMTD, TGIFD, and IPSC3D use the native vocoder/audio path. They do **not** use MMDVM_Bridge, Analog_Bridge, or md380-emu for DMR audio. M17D also uses its own native audio configuration.
+
+The supplied `[native_audio]` gain and AGC values are tested baseline defaults, not universal values for every installation. Different radios, AllStar audio levels, interfaces, and local systems may need different `rx_gain` or `tx_gain` values. AGC is enabled by default to reduce large talker-to-talker level differences.
+
 ### 2. BrandMeister — `bmtd.ini`
 
 File: `/var/www/html/alltune2/bmtd/config/bmtd.ini`
@@ -122,7 +130,18 @@ Change only the station-specific values. Do not remove other sections from the s
 | `[private_node]` | `mynode` | Must match `MYNODE` in `config.ini` |
 | `[private_node]` | `private_node` | Must match `DVSWITCH_NODE` in `config.ini` |
 | `[private_node]` | `autoload_mode` | Normally `transceive` |
-| `[tlv]` | `rx_port` / `tx_port` | Example `31103` / `31100` — keep unless your Analog_Bridge ports differ |
+| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
+| `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
+| `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
+| `[native_audio]` | `tx_gain` | Transmit level baseline; adjust for your system |
+| `[native_audio]` | `limiter` | Peak limiter; supplied default is `32700` |
+| `[native_audio]` | `agc_enabled` | Automatic receive-level balancing; supplied default is `true` |
+| `[native_audio]` | `agc_target_rms` | AGC target level; supplied default is `4500` |
+| `[native_audio]` | `agc_min_gain` / `agc_max_gain` | AGC gain range; supplied defaults are `0.25` / `4.0` |
+| `[native_audio]` | `agc_attack_ms` / `agc_release_ms` | AGC response timing; supplied defaults are `60` / `500` |
+| `[native_audio]` | `agc_noise_gate_rms` | Noise gate threshold; supplied default is `250` |
+| `[native_audio]` | `agc_peak_limit` | AGC output peak ceiling; supplied default is `22000` |
 
 Representative values (not a complete replacement file):
 
@@ -142,13 +161,27 @@ mynode="YOUR_ALLSTAR_NODE"
 private_node="YOUR_DVSWITCH_NODE"
 autoload_mode=transceive
 
-[tlv]
-rx_port=31103
-tx_host=127.0.0.1
-tx_port=31100
+[native_audio]
+enabled=true
+usrp_host=127.0.0.1
+usrp_listen_port=34001
+usrp_send_port=32001
+rx_gain=3.0
+tx_gain=0.5
+limiter=32700
+agc_enabled=true
+agc_target_rms=4500
+agc_min_gain=0.25
+agc_max_gain=4.0
+agc_attack_ms=60
+agc_release_ms=500
+agc_noise_gate_rms=250
+agc_peak_limit=22000
 ```
 
 **BrandMeister hotspot ID:** A common example is base DMR ID `1234567` with the `11` suffix, giving hotspot ID `123456711`. Enter the hotspot ID registered for your BrandMeister connection; do not substitute your TGIF hotspot ID.
+
+The supplied `rx_gain`, `tx_gain`, and AGC values are starting points. Keep AGC enabled unless you have a reason to disable it, and adjust the fixed gain values to suit your own AllStar/audio setup.
 
 ### 3. TGIF — `tgifd.ini`
 
@@ -166,8 +199,18 @@ Change only the station-specific values. Preserve the remaining sections.
 | `[tgif]` | `options` | Matching reflector string, e.g. `StartRef=9990;RelinkTime=60` |
 | `[private_node]` | `mynode` / `private_node` | Must match `config.ini` |
 | `[private_node]` | `autoload_mode` | Normally `transceive` |
-| `[tlv]` | `inbound_slot` | Keep `2` |
-| `[mmdvm]` | `slots` | Keep `2` (metadata only; not an MMDVM_Bridge dependency) |
+| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
+| `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
+| `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
+| `[native_audio]` | `tx_gain` | Transmit level baseline; adjust for your system |
+| `[native_audio]` | `limiter` | Peak limiter; supplied default is `32700` |
+| `[native_audio]` | `agc_enabled` | Automatic receive-level balancing; supplied default is `true` |
+| `[native_audio]` | `agc_target_rms` | AGC target level; supplied default is `4500` |
+| `[native_audio]` | `agc_min_gain` / `agc_max_gain` | AGC gain range; supplied defaults are `0.25` / `4.0` |
+| `[native_audio]` | `agc_attack_ms` / `agc_release_ms` | AGC response timing; supplied defaults are `60` / `500` |
+| `[native_audio]` | `agc_noise_gate_rms` | Noise gate threshold; supplied default is `250` |
+| `[native_audio]` | `agc_peak_limit` | AGC output peak ceiling; supplied default is `22000` |
 
 Representative values:
 
@@ -187,40 +230,53 @@ mynode="YOUR_ALLSTAR_NODE"
 private_node="YOUR_DVSWITCH_NODE"
 autoload_mode=transceive
 
-[tlv]
-rx_port=31103
-tx_host=127.0.0.1
-tx_port=31100
-inbound_slot=2
-
-[mmdvm]
-slots=2
+[native_audio]
+enabled=true
+usrp_host=127.0.0.1
+usrp_listen_port=34001
+usrp_send_port=32001
+rx_gain=3.0
+tx_gain=0.5
+limiter=32700
+agc_enabled=true
+agc_target_rms=4500
+agc_min_gain=0.25
+agc_max_gain=4.0
+agc_attack_ms=60
+agc_release_ms=500
+agc_noise_gate_rms=250
+agc_peak_limit=22000
 ```
 
 **TGIF hotspot ID:** In the AllTune2 example, the TGIF hotspot ID is the BrandMeister hotspot ID **+1**: base DMR ID `1234567` → BrandMeister hotspot ID `123456711` → TGIF hotspot ID `123456712`. Enter `123456712` as `hotspot_radio_id` only if that is the ID assigned or configured for your TGIF connection; otherwise use your actual TGIF hotspot ID.
 
-When changing the startup talkgroup, keep `startup_tg` and the `StartRef` value inside `options` consistent.
+When changing the startup talkgroup, keep `startup_tg` and the `StartRef` value inside `options` consistent. The supplied audio/AGC values are a baseline; adjust gain for your own system if needed.
 
 ### 4. M17 — `m17d.ini`
 
 File: `/var/www/html/alltune2/m17d/config/m17d.ini`
 
-The installer creates this file from the supplied example when it is missing and attempts to populate the callsign, main AllStarLink node, and private digital node from the existing AllTune2 / DVSwitch configuration. Preserve the remaining supplied settings unless your local audio path requires something different.
+The installer creates this file from the supplied example when it is missing and migrates supported older settings when necessary. Preserve the supplied structure and change only station-specific values or audio levels you intentionally want to tune.
 
 | Section | Setting | Purpose / example |
 |---|---|---|
 | `[identity]` | `callsign` | Your callsign |
 | `[private_node]` | `mynode` | Must match `MYNODE` in `config.ini` |
 | `[private_node]` | `private_node` | Must match `DVSWITCH_NODE` in `config.ini` |
-| `[private_node]` | `asterisk_bin` | Normally `/usr/sbin/asterisk` |
-| `[private_node]` | `analog_bridge_service` | Normally `analog_bridge` |
-| `[usrp]` | `host` | Normally `127.0.0.1` |
-| `[usrp]` | `listen_port` / `send_port` | Normally `34001` / `32001` |
-| `[audio]` | `rx_gain` | M17 receive gain; supplied default is `2.5` |
-| `[audio]` | `tx_gain` | M17 transmit gain; default is `1.0` |
-| `[audio]` | `agc_enabled` | Optional receive AGC; default is `false` |
+| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
+| `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
+| `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
+| `[native_audio]` | `tx_gain` | Transmit level baseline; adjust for your system |
+| `[native_audio]` | `limiter` | Peak limiter; supplied default is `32700` |
+| `[native_audio]` | `agc_enabled` | Automatic receive-level balancing; supplied default is `true` |
+| `[native_audio]` | `agc_target_rms` | AGC target level; supplied default is `4500` |
+| `[native_audio]` | `agc_min_gain` / `agc_max_gain` | AGC gain range; supplied defaults are `0.25` / `4.0` |
+| `[native_audio]` | `agc_attack_ms` / `agc_release_ms` | AGC response timing; supplied defaults are `60` / `500` |
+| `[native_audio]` | `agc_noise_gate_rms` | Noise gate threshold; supplied default is `250` |
+| `[native_audio]` | `agc_peak_limit` | AGC output peak ceiling; supplied default is `22000` |
 | `[logging]` | `log_file` | Production M17D log path |
-| `[runtime]` | `ready_file` / `retune_file` / `retune_ack_file` / `state_file` | Runtime coordination/state paths; keep the supplied production paths |
+| `[logging]` | `packet_debug` | Normally `false` |
 
 Representative values:
 
@@ -231,45 +287,44 @@ callsign=YOUR_CALLSIGN
 [private_node]
 mynode=YOUR_ALLSTAR_NODE
 private_node=YOUR_DVSWITCH_NODE
-asterisk_bin=/usr/sbin/asterisk
-analog_bridge_service=analog_bridge
 
-[usrp]
-host=127.0.0.1
-listen_port=34001
-send_port=32001
-
-[audio]
-rx_gain=2.5
-tx_gain=1.0
-agc_enabled=false
+[native_audio]
+enabled=true
+usrp_host=127.0.0.1
+usrp_listen_port=34001
+usrp_send_port=32001
+rx_gain=3.0
+tx_gain=1.00
+limiter=32700
+agc_enabled=true
+agc_target_rms=4500
+agc_min_gain=0.25
+agc_max_gain=4.0
+agc_attack_ms=60
+agc_release_ms=500
+agc_noise_gate_rms=250
+agc_peak_limit=22000
 
 [logging]
 log_file=/var/www/html/alltune2/logs/m17d.log
 packet_debug=false
-
-[runtime]
-ready_file=/run/alltune2-m17-ready
-retune_file=/run/alltune2-m17-retune
-retune_ack_file=/run/alltune2-m17-retune-ack
-state_file=/var/www/html/alltune2/run/alltune2-m17d.state
 ```
 
 **Note:** AllTune2 supports native M17 operation. M17-DMR cross-mode operation is not supported.
 
-M17D temporarily uses the configured Analog_Bridge USRP audio path while connected. Leave a working `/opt/Analog_Bridge/Analog_Bridge.ini` unchanged; AllTune2 does not require an M17-specific edit to that file.
+The supplied M17 gain and AGC values are a baseline. Adjust them only if your local audio path needs a different level.
 
 ### 5. IPSC3 — `ipsc3d.ini`
 
 File: `/var/www/html/alltune2/ipsc3/config/ipsc3d.ini`
 
-The installer creates this file from the supplied example when it is missing and attempts to populate the callsign, gateway DMR ID, hotspot/repeater ID, main AllStarLink node, and private digital node from the existing AllTune2 / DVSwitch configuration. Review the selected server and security key before connecting.
+The installer creates this file from the supplied example when it is missing and migrates supported older settings when necessary. Review the selected server and security key before connecting.
 
 | Section | Setting | Purpose / example |
 |---|---|---|
 | `[identity]` | `callsign` | Your callsign |
 | `[identity]` | `dmr_id` | Your base/gateway DMR ID |
-| `[identity]` | `hotspot_radio_id` | Separate repeater/hotspot ID used by the local digital path |
+| `[identity]` | `hotspot_radio_id` | Separate repeater/hotspot ID used by IPSC3D |
 | `[ipsc3]` | `server` | Selects one of the supplied server sections, e.g. `us` |
 | `[ipsc3]` | `host` / `port` | Active IPSC3 server address and port |
 | `[ipsc3]` | `security_key` | IPSC3 network security key |
@@ -277,9 +332,18 @@ The installer creates this file from the supplied example when it is missing and
 | `[ipsc3]` | `default_slot` | Default slot used by IPSC3D |
 | `[private_node]` | `mynode` / `private_node` | Must match `config.ini` |
 | `[private_node]` | `autoload_mode` | Normally `transceive` |
-| `[tlv]` | `rx_port` / `tx_port` | Normally `31103` / `31100` |
-| `[tlv]` | `inbound_slot` | Keep the supplied value unless your local configuration requires otherwise |
-| `[mmdvm]` | `slots` | Metadata used by IPSC3D; keep the supplied value unless required otherwise |
+| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
+| `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
+| `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
+| `[native_audio]` | `tx_gain` | Transmit level baseline; adjust for your system |
+| `[native_audio]` | `limiter` | Peak limiter; supplied default is `32700` |
+| `[native_audio]` | `agc_enabled` | Automatic receive-level balancing; supplied default is `true` |
+| `[native_audio]` | `agc_target_rms` | AGC target level; supplied default is `4500` |
+| `[native_audio]` | `agc_min_gain` / `agc_max_gain` | AGC gain range; supplied defaults are `0.25` / `4.0` |
+| `[native_audio]` | `agc_attack_ms` / `agc_release_ms` | AGC response timing; supplied defaults are `60` / `500` |
+| `[native_audio]` | `agc_noise_gate_rms` | Noise gate threshold; supplied default is `250` |
+| `[native_audio]` | `agc_peak_limit` | AGC output peak ceiling; supplied default is `22000` |
 
 Representative values (not a complete replacement file):
 
@@ -300,31 +364,35 @@ server=us
 
 [private_node]
 enabled=true
-asterisk_bin=/usr/sbin/asterisk
 mynode=YOUR_ALLSTAR_NODE
 private_node=YOUR_DVSWITCH_NODE
 autoload_mode=transceive
 
-[tlv]
-rx_port=31103
-tx_host=127.0.0.1
-tx_port=31100
-timeout_ms=500
-inbound_slot=2
+[native_audio]
+enabled=true
+usrp_host=127.0.0.1
+usrp_listen_port=34001
+usrp_send_port=32001
+rx_gain=6.0
+tx_gain=0.5
+limiter=32700
+agc_enabled=true
+agc_target_rms=4500
+agc_min_gain=0.25
+agc_max_gain=4.0
+agc_attack_ms=60
+agc_release_ms=500
+agc_noise_gate_rms=250
+agc_peak_limit=22000
 ```
 
-Keep `dmr_id` and `hotspot_radio_id` as separate values. IPSC3D uses the gateway DMR ID for the network/session identity and the hotspot/repeater ID for the local digital-radio metadata path.
+Keep `dmr_id` and `hotspot_radio_id` as separate values. The supplied IPSC3 audio/AGC values are the current baseline and may be adjusted for your own system if needed.
 
 ### Backends and architectures
 
-| Network | ARM64/aarch64 binary | AMD64/x86_64 binary |
-|---|---|---|
-| BrandMeister (BMTD) | `bmtd/bin/bmtd` | `bmtd/bin/bmtdamd` |
-| TGIF (TGIFD) | `tgif/bin/tgifd` | `tgif/bin/tgifdamd` |
-| M17 (M17D) | `m17d/bin/m17d-arm64` | `m17d/bin/m17amd64` |
-| IPSC3 (IPSC3D) | `ipsc3/bin/ipsc3d-arm64` | `ipsc3/bin/ipsc3d-amd64` |
+AllTune2 includes compiled backend binaries for both **ARM64/aarch64** and **AMD64/x86_64**. The installer detects the machine architecture and uses the matching BMTD, TGIFD, M17D, and IPSC3D binaries.
 
-The installer selects the correct binary for the machine. ARM64 and AMD64 binaries are required whenever private native backend code changes.
+Both architecture sets may be present in the repository; only the matching binaries are selected for use.
 
 ## Open the dashboard
 
@@ -365,7 +433,7 @@ Normal setup and update leave existing authentication settings unchanged. The in
 |---|---|
 | **BrandMeister** | Talkgroup number or Favorite. Private calls: append one `#` to a DMR ID. Select another TG and Connect to change. |
 | **TGIF** | Talkgroup number or Favorite. Select another TG and Connect to change. |
-| **M17** | Reflector and module selection or Favorite. M17D uses the native M17 backend and the configured private-node audio path. |
+| **M17** | Reflector and module selection or Favorite. M17D uses its native audio path and configurable gain/AGC settings. |
 | **IPSC3** | Talkgroup number or Favorite. Select another TG and Connect to change; the active IPSC3 server is selected in `ipsc3d.ini`. |
 | **YSF** | Room or reflector that already works on the base system. |
 | **D-Star** | Reflector; requires `DSTAR_ENABLED=1` and a working base mode. |
@@ -380,6 +448,8 @@ Normal setup and update leave existing authentication settings unchanged. The in
 
 In **Live Status → Connected Nodes**, click the **Transceive** or **Local Monitor** label on an eligible AllStarLink, EchoLink, or private DVSwitch row to change the mode on your side (including incoming links). Local Monitor lets you hear the remote station without sending your transmitted audio back. Raw IAX channels, Web Transceiver connections, and named app_rpt/IAX clients do not have this control.
 
+**AllStarLink mode-change compatibility:** Some remote AllStarLink nodes or reflectors may not accept a live Transceive / Local Monitor mode change and may drop or temporarily refuse the connection. If this occurs, AllTune2 reports the failure and clears stale local tracking so a new connection can be attempted. This behavior is controlled by the remote node/reflector and may not occur on other nodes.
+
 **Disconnect DVSwitch** removes the private digital-audio link without restarting Asterisk. **Disconnect All** performs a broader reset and restarts Asterisk.
 
 Spoken browser alerts announce supported connect and disconnect events. When the standalone AllStar View application is installed, a navigation button appears.
@@ -392,18 +462,19 @@ When an AllStarLink or EchoLink node is connected, a star appears in Live Status
 - `☆` — not yet saved; click to add it.
 - `★` — already saved; click to edit it.
 
-Your personal list is stored at `/var/www/html/alltune2/data/favorites.txt`. A neutral example is provided at `data/favorites.example.txt`. Do not commit your live Favorites file.
+Your personal list is stored at `/var/www/html/alltune2/data/favorites.txt`. A neutral example is provided at `data/favorites.example.txt`. **Normal installer updates preserve your existing `favorites.txt`; it is created from the example only when the live file does not already exist.** Do not commit your live Favorites file.
 
 ## Troubleshooting
 
 | Problem | Check first |
 |---|---|
 | **BrandMeister does not connect** | `config.ini`, `bmtd/config/bmtd.ini`, `logs/bmtd.log`. Run `sudo /var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh status`. Verify host, port, password, DMR ID, and hotspot ID. |
-| **TGIF does not connect or inbound audio is unreliable** | `tgif/config/tgifd.ini`, `logs/tgifd.log`. Run `sudo /var/www/html/alltune2/tgif/alltune2-tgifd-helper.sh status`. Confirm `security_key`, IDs, `startup_tg`/`options`, and `[tlv] inbound_slot=2`. |
-| **M17 does not connect or audio is missing** | `m17d/config/m17d.ini`, `logs/m17d.log`. Run `sudo /var/www/html/alltune2/m17d/alltune2-m17d-helper.sh status`. Confirm callsign, node values, USRP ports, Codec2 runtime, and that Analog_Bridge is healthy when M17D is inactive. |
-| **IPSC3 does not connect or audio/identity is wrong** | `ipsc3/config/ipsc3d.ini`, `logs/ipsc3d.log`. Run `sudo /var/www/html/alltune2/ipsc3/alltune2-ipsc3d-helper.sh status`. Confirm server/security key, gateway DMR ID, separate hotspot/repeater ID, node values, and TLV settings. |
+| **TGIF does not connect or audio is wrong** | `tgif/config/tgifd.ini`, `logs/tgifd.log`. Run `sudo /var/www/html/alltune2/tgif/alltune2-tgifd-helper.sh status`. Confirm `security_key`, IDs, `startup_tg`/`options`, and `[native_audio]` settings. |
+| **M17 does not connect or audio is missing** | `m17d/config/m17d.ini`, `logs/m17d.log`. Run `sudo /var/www/html/alltune2/m17d/alltune2-m17d-helper.sh status`. Confirm callsign, node values, `[native_audio]` ports/gain/AGC, and Codec2 runtime. |
+| **IPSC3 does not connect or audio/identity is wrong** | `ipsc3/config/ipsc3d.ini`, `logs/ipsc3d.log`. Run `sudo /var/www/html/alltune2/ipsc3/alltune2-ipsc3d-helper.sh status`. Confirm server/security key, gateway DMR ID, separate hotspot/repeater ID, node values, and `[native_audio]` settings. |
 | **YSF / D-Star / P25 / NXDN missing** | Confirm the base MMDVM_Bridge/DVSwitch mode works, the enable flag is set, node values are correct, and `/opt/MMDVM_Bridge/dvswitch.sh` exists. |
-| **Choppy or broken audio** | Restart Analog_Bridge after disconnecting active calls: `sudo systemctl restart analog_bridge`. |
+| **Native backend audio too loud / too quiet** | Adjust the backend's `[native_audio] rx_gain` / `tx_gain`. AGC is enabled by default to reduce talker-to-talker level variation. |
+| **YSF / D-Star / P25 / NXDN audio problem** | Check the existing DVSwitch / Analog_Bridge / MMDVM_Bridge path for that legacy mode. |
 | **Login not working** | Review the auth lines in `config.ini` and use `--set-admin-password`. Do not hand-edit the hash. |
 | **HTTPS certificate warning** | Confirm the browser hostname matches the certificate and that ports 80/443 reach the node rather than the router. |
 | **After an update** | Check the release notes. Rerun `sudo ./setup_alltune2.sh` if helpers, binaries, permissions, or Apache rules changed. |
@@ -426,3 +497,13 @@ Do not change these underlying files unless required for your already-working DV
 **Release history and upgrade-specific notes are documented with each [GitHub release](https://github.com/TerryClaiborne/alltune2/releases).**
 
 **Contact:** [kc3kmv@yahoo.com](mailto:kc3kmv@yahoo.com)
+
+## Uninstall
+
+Complete terminal-based uninstall instructions are provided in:
+
+```text
+/var/www/html/alltune2/alltune2uninstallhowto.txt
+```
+
+The uninstall guide removes the AllTune2 application and its AllTune2-specific integration while preserving shared system packages and existing `/var/backups/alltune2` backups. Review the guide before running it.

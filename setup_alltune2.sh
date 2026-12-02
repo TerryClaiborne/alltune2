@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
 APP_NAME="AllTune2"
 APP_DIR="/var/www/html/alltune2"
@@ -20,6 +21,7 @@ STATUS_CACHE_HELPER="$APP_CODE_DIR/Support/StatusHelperCache.php"
 STATUS_CACHE_REFRESH="$BIN_DIR/alltune2-status-cache-refresh.php"
 STATUS_CACHE_LAUNCH="$STATUS_CACHE_DIR/refresh.launch"
 STATUS_CACHE_LOCK="$STATUS_CACHE_DIR/refresh.lock"
+BACKEND_CONFIG_MIGRATOR="$BIN_DIR/alltune2-backend-config-migrate.py"
 BMTD_DIR="$APP_DIR/bmtd"
 BMTD_CONFIG_DIR="$BMTD_DIR/config"
 BMTD_DOCS_DIR="$BMTD_DIR/docs"
@@ -86,6 +88,7 @@ IPSC3_CONFIG_HAS_PLACEHOLDERS=0
 
 SETUP_COMPLETED=0
 SKIP_APT="${ALLTUNE2_SKIP_APT:-0}"
+BACKUP_ROOT="${ALLTUNE2_BACKUP_ROOT:-/var/backups/alltune2}"
 
 WEB_USER="www-data"
 WEB_GROUP="www-data"
@@ -546,7 +549,7 @@ create_config_if_missing() {
         log "config.ini already exists. Preserving current values."
     elif [[ -f "$APP_DIR/config.ini.example" ]]; then
         log "Creating starter config.ini from config.ini.example..."
-        cp -f "$APP_DIR/config.ini.example" "$CONFIG_FILE"
+        install -m 0640 -o root -g "$WEB_GROUP" "$APP_DIR/config.ini.example" "$CONFIG_FILE"
         quiet_detail "Created starter config: $CONFIG_FILE"
     else
         fail "Neither $CONFIG_FILE nor $APP_DIR/config.ini.example exists."
@@ -706,38 +709,36 @@ EOF
     chown "$WEB_USER":"$WEB_GROUP" "$FAVORITES_FILE"
 }
 
-config_value_or_empty() {
-    local key="$1"
-    [[ -f "$CONFIG_FILE" ]] || return 0
-    awk -F= -v key="$key" '
-        $1 ~ "^[[:space:]]*" key "[[:space:]]*$" {
-            value = $2
-            sub(/^[[:space:]]+/, "", value)
-            sub(/[[:space:]]+$/, "", value)
-            gsub(/^"|"$/, "", value)
-            print value
-            exit
-        }
-    ' "$CONFIG_FILE"
+read_ini_value() {
+    local file="$1" key="$2" comments="$3"
+    [[ -f "$file" ]] || return 0
+    python3 - "$file" "$key" "$comments" <<'PYVALUE'
+import sys
+from pathlib import Path
+file, key, comments = sys.argv[1:]
+for line in Path(file).read_text().splitlines():
+    left, sep, value = line.partition('=')
+    if not sep or left.strip() != key:
+        continue
+    value = value.strip()
+    if value.startswith(('"', "'")):
+        quote = value[0]
+        escaped = False
+        for i, c in enumerate(value[1:], 1):
+            if c == quote and not escaped:
+                value = value[1:i]
+                break
+            escaped = c == '\\' and not escaped
+    elif comments == '1':
+        import re
+        value = re.split(r'[;#]', value, maxsplit=1)[0].strip()
+    print(value)
+    break
+PYVALUE
 }
 
-ini_value_any_section() {
-    local file="$1"
-    local key="$2"
-    [[ -f "$file" ]] || return 0
-    awk -F= -v key="$key" '
-        $1 ~ "^[[:space:]]*" key "[[:space:]]*$" {
-            value = $2
-            # Strip inline comments used in DVSwitch/MMDVM INI files.
-            sub(/[[:space:]]*[;#].*$/, "", value)
-            sub(/^[[:space:]]+/, "", value)
-            sub(/[[:space:]]+$/, "", value)
-            gsub(/^"|"$/, "", value)
-            print value
-            exit
-        }
-    ' "$file"
-}
+config_value_or_empty() { read_ini_value "$CONFIG_FILE" "$1" 0; }
+ini_value_any_section() { read_ini_value "$1" "$2" 1; }
 
 is_placeholder_value() {
     local value="$1"
@@ -828,64 +829,7 @@ PYTGIFDINI
 }
 
 create_tgifd_config_example_if_missing() {
-    if [[ -f "$TGIF_CONFIG_EXAMPLE" ]]; then
-        log "tgifd.ini.example already exists. Preserving repo example file."
-        chmod 0644 "$TGIF_CONFIG_EXAMPLE"
-        chown root:root "$TGIF_CONFIG_EXAMPLE"
-        return
-    fi
-
-    log "Creating starter tgifd.ini.example..."
-    mkdir -p "$TGIF_CONFIG_DIR"
-    cat > "$TGIF_CONFIG_EXAMPLE" <<'EOFTGIFDINIEXAMPLE'
-[general]
-log_file=/var/www/html/alltune2/logs/tgifd.log
-
-[identity]
-callsign=YOURCALL
-dmr_id=YOUR_GATEWAY_DMR_ID
-hotspot_radio_id=YOUR_HOTSPOT_ID_PLUS_1
-
-[tgif]
-host=tgif.network
-port=62031
-security_key="YOUR_TGIF_SECURITY_KEY"
-startup_tg=9990
-options=StartRef=9990;RelinkTime=60
-
-[behavior]
-receive_timeout_ms=1000
-keepalive_seconds=5
-protocol_assert_seconds=30
-soft_refresh_trigger_missed=2
-max_missed=5
-reconnect_delay_seconds=5
-
-[network]
-local_bind_port=0
-
-[tlv]
-rx_port=31103
-tx_host=127.0.0.1
-tx_port=31100
-timeout_ms=500
-inbound_slot=2
-
-[private_node]
-enabled=true
-asterisk_bin=/usr/sbin/asterisk
-mynode="YOUR_ALLSTAR_NODE"
-private_node="YOUR_DVSWITCH_NODE"
-autoload_mode=transceive
-
-[mmdvm]
-; TGIFD reads this section from tgifd.ini for TGIF metadata.
-; It does not mean TGIFD depends on MMDVM_Bridge.ini at runtime.
-; Keep slots=2 for the AllTune2/TLV audio path.
-slots=2
-
-EOFTGIFDINIEXAMPLE
-
+    [[ -f "$TGIF_CONFIG_EXAMPLE" ]] || fail "Required TGIFD config example is missing: $TGIF_CONFIG_EXAMPLE"
     chmod 0644 "$TGIF_CONFIG_EXAMPLE"
     chown root:root "$TGIF_CONFIG_EXAMPLE"
 }
@@ -898,7 +842,7 @@ create_tgifd_config_if_missing() {
         log "Live tgifd.ini already exists. Preserving current values."
     elif [[ -f "$TGIF_CONFIG_EXAMPLE" ]]; then
         log "Creating starter tgifd.ini from tgifd.ini.example..."
-        cp -f "$TGIF_CONFIG_EXAMPLE" "$TGIF_CONFIG_FILE"
+        install -m 0640 -o root -g "$WEB_GROUP" "$TGIF_CONFIG_EXAMPLE" "$TGIF_CONFIG_FILE"
         TGIF_CONFIG_CREATED_THIS_RUN=1
         quiet_detail "Created starter TGIFD config: $TGIF_CONFIG_FILE"
     else
@@ -967,11 +911,6 @@ sync_tgifd_config_from_system_if_safe() {
     tgifd_ini_set_if_placeholder_or_missing "private_node" "mynode" "$mynode"
     tgifd_ini_set_if_placeholder_or_missing "private_node" "private_node" "$dvswitch_node"
 
-    # TGIFD does not depend on MMDVM_Bridge.ini at runtime.
-    # Keep only the required AllTune2/TLV slot defaults in the generated starter config.
-    tgifd_ini_set_if_placeholder_or_missing "mmdvm" "slots" "2"
-    tgifd_ini_set_if_placeholder_or_missing "tlv" "inbound_slot" "2"
-
     chmod 0640 "$TGIF_CONFIG_FILE"
     chown root:"$WEB_GROUP" "$TGIF_CONFIG_FILE"
 }
@@ -995,74 +934,12 @@ check_tgifd_config_content() {
         warn "tgifd.ini does not define security_key. TGIFD authentication may fail."
     fi
 
-    if ! awk -F= '
-        /^[[:space:]]*\[tlv\][[:space:]]*$/ {in_tlv=1; next}
-        /^[[:space:]]*\[/ {in_tlv=0}
-        in_tlv && $1 ~ /^[[:space:]]*inbound_slot[[:space:]]*$/ {v=$2; gsub(/[[:space:]]/, "", v); found=(v=="2")}
-        END {exit(found ? 0 : 1)}
-    ' "$TGIF_CONFIG_FILE"; then
-        warn "tgifd.ini [tlv] inbound_slot is not 2. Inbound TGIF audio may be unreliable."
-    fi
 
-    if ! awk -F= '
-        /^[[:space:]]*\[mmdvm\][[:space:]]*$/ {in_mmdvm=1; next}
-        /^[[:space:]]*\[/ {in_mmdvm=0}
-        in_mmdvm && $1 ~ /^[[:space:]]*slots[[:space:]]*$/ {v=$2; gsub(/[[:space:]]/, "", v); found=(v=="2")}
-        END {exit(found ? 0 : 1)}
-    ' "$TGIF_CONFIG_FILE"; then
-        warn "tgifd.ini [mmdvm] slots is not 2. TGIFD may not work correctly."
-    fi
 }
 
 
 create_bmtd_config_example_if_missing() {
-    if [[ -f "$BMTD_CONFIG_EXAMPLE" ]]; then
-        log "bmtd.ini.example already exists. Preserving repo example file."
-        chmod 0644 "$BMTD_CONFIG_EXAMPLE"
-        chown root:root "$BMTD_CONFIG_EXAMPLE"
-        return
-    fi
-
-    log "Creating starter bmtd.ini.example..."
-    mkdir -p "$BMTD_CONFIG_DIR"
-    cat > "$BMTD_CONFIG_EXAMPLE" <<'EOFBMTDINIEXAMPLE'
-; AllTune2 BMTD configuration example
-
-[general]
-log_file=/var/www/html/alltune2/logs/bmtd.log
-
-[brandmeister]
-host=3104.repeater.net
-port=54006
-password=YOUR_BRANDMEISTER_HOTSPOT_PASSWORD
-
-[identity]
-dmr_id=YOUR_DMR_ID
-hotspot_radio_id=YOUR_BM_HOTSPOT_ID
-callsign=YOUR_CALLSIGN
-
-[tlv]
-rx_port=31103
-tx_host=127.0.0.1
-tx_port=31100
-timeout_ms=1000
-
-[behavior]
-startup_tg=0
-keepalive_seconds=5
-rx_idle_end_ms=1500
-reconnect_delay_seconds=3
-max_missed=3
-
-[private_node]
-enabled=true
-asterisk_bin=/usr/sbin/asterisk
-mynode="YOUR_ALLSTAR_NODE"
-private_node="YOUR_DVSWITCH_NODE"
-autoload_mode=transceive
-
-EOFBMTDINIEXAMPLE
-
+    [[ -f "$BMTD_CONFIG_EXAMPLE" ]] || fail "Required BMTD config example is missing: $BMTD_CONFIG_EXAMPLE"
     chmod 0644 "$BMTD_CONFIG_EXAMPLE"
     chown root:root "$BMTD_CONFIG_EXAMPLE"
 }
@@ -1075,7 +952,7 @@ create_bmtd_config_if_missing() {
         log "Live bmtd.ini already exists. Preserving current values."
     elif [[ -f "$BMTD_CONFIG_EXAMPLE" ]]; then
         log "Creating starter bmtd.ini from bmtd.ini.example..."
-        cp -f "$BMTD_CONFIG_EXAMPLE" "$BMTD_CONFIG_FILE"
+        install -m 0640 -o root -g "$WEB_GROUP" "$BMTD_CONFIG_EXAMPLE" "$BMTD_CONFIG_FILE"
         BMTD_CONFIG_CREATED_THIS_RUN=1
         quiet_detail "Created starter BMTD config: $BMTD_CONFIG_FILE"
     else
@@ -1339,40 +1216,7 @@ PYUSRP
 }
 
 create_m17d_config_example_if_missing() {
-    if [[ ! -f "$M17_CONFIG_EXAMPLE" ]]; then
-        log "Creating starter m17d.ini.example..."
-        mkdir -p "$M17_CONFIG_DIR"
-        cat > "$M17_CONFIG_EXAMPLE" <<'EOFM17INI'
-[identity]
-callsign = YOUR_CALLSIGN
-
-[private_node]
-mynode = YOUR_ALLSTAR_NODE
-private_node = YOUR_DVSWITCH_PRIVATE_NODE
-asterisk_bin = /usr/sbin/asterisk
-analog_bridge_service = analog_bridge
-
-[usrp]
-host = 127.0.0.1
-listen_port = 34001
-send_port = 32001
-
-[audio]
-rx_gain = 2.5
-tx_gain = 1.0
-agc_enabled = false
-
-[logging]
-log_file = /var/www/html/alltune2/logs/m17d.log
-packet_debug = false
-
-[runtime]
-ready_file = /run/alltune2-m17-ready
-retune_file = /run/alltune2-m17-retune
-retune_ack_file = /run/alltune2-m17-retune-ack
-state_file = /var/www/html/alltune2/run/alltune2-m17d.state
-EOFM17INI
-    fi
+    [[ -f "$M17_CONFIG_EXAMPLE" ]] || fail "Required M17D config example is missing: $M17_CONFIG_EXAMPLE"
     chmod 0644 "$M17_CONFIG_EXAMPLE"
     chown root:root "$M17_CONFIG_EXAMPLE"
 }
@@ -1382,102 +1226,13 @@ create_m17d_config_if_missing() {
     if [[ -f "$M17_CONFIG_FILE" ]]; then
         log "Live m17d.ini already exists. Preserving current values."
     elif [[ -f "$M17_CONFIG_EXAMPLE" ]]; then
-        cp -f "$M17_CONFIG_EXAMPLE" "$M17_CONFIG_FILE"
+        install -m 0640 -o root -g "$WEB_GROUP" "$M17_CONFIG_EXAMPLE" "$M17_CONFIG_FILE"
         M17_CONFIG_CREATED_THIS_RUN=1
     else
         fail "Neither $M17_CONFIG_FILE nor $M17_CONFIG_EXAMPLE exists."
     fi
     chmod 0640 "$M17_CONFIG_FILE"
     chown root:"$WEB_GROUP" "$M17_CONFIG_FILE"
-}
-
-ensure_m17d_audio_defaults_if_missing() {
-    python3 - "$M17_CONFIG_FILE" <<'PYM17DEFAULTS'
-def merge_m17_audio(data):
-    import re
-    lines = data.splitlines(keepends=True)
-    newline = b"\r\n" if b"\r\n" in data else b"\n"
-    headers = []
-
-    for i, line in enumerate(lines):
-        m = re.fullmatch(
-            rb"[ \t]*\[([^\]\r\n]+)\][ \t]*(?:\r?\n)?",
-            line
-        )
-        if m:
-            headers.append((i, m.group(1).lower()))
-
-    audio = [i for i, name in headers if name == b"audio"]
-    if len(audio) > 1:
-        raise ValueError("Duplicate [audio] sections")
-
-    defaults = (
-        (b"tx_gain", b"1.0"),
-        (b"agc_enabled", b"false"),
-    )
-
-    if not audio:
-        suffix = b"" if not data or data.endswith(b"\n") else newline
-        return (
-            data + suffix + b"[audio]" + newline +
-            b"".join(k + b" = " + v + newline for k, v in defaults)
-        )
-
-    start = audio[0] + 1
-    end = next(
-        (i for i, name in headers if i >= start),
-        len(lines)
-    )
-    body = b"".join(lines[start:end])
-
-    missing = [
-        (k, v) for k, v in defaults
-        if not re.search(rb"(?im)^[ \t]*" + k + rb"[ \t]*=", body)
-    ]
-    if not missing:
-        return data
-
-    pos = end
-    while pos > start and not lines[pos - 1].strip():
-        pos -= 1
-
-    prefix = (
-        newline if pos > 0 and not lines[pos - 1].endswith(b"\n")
-        else b""
-    )
-    lines.insert(
-        pos,
-        prefix + b"".join(
-            k + b" = " + v + newline for k, v in missing
-        )
-    )
-    return b"".join(lines)
-
-from pathlib import Path
-import os, sys
-
-path = Path(sys.argv[1])
-if path.is_symlink() or not path.is_file():
-    raise SystemExit("STOP: Unsafe M17 configuration")
-
-original = path.read_bytes()
-updated = merge_m17_audio(original)
-
-if updated != original:
-    temp = path.with_name(".m17d.ini.audio-update")
-    if temp.exists():
-        raise SystemExit("STOP: Temporary M17 file exists")
-
-    st = path.stat()
-    try:
-        with temp.open("xb") as output:
-            output.write(updated)
-        os.chown(temp, st.st_uid, st.st_gid)
-        os.chmod(temp, st.st_mode & 0o7777)
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
-PYM17DEFAULTS
 }
 
 sync_m17d_config_from_system_if_safe() {
@@ -1494,9 +1249,9 @@ sync_m17d_config_from_system_if_safe() {
     usrp="$(discover_private_usrp_tuple "$dvswitch_node" || true)"
     if [[ -n "$usrp" ]]; then
         IFS=$'\t' read -r host listen send <<<"$usrp"
-        backend_ini_set_if_placeholder_or_missing "$M17_CONFIG_FILE" usrp host "$host"
-        backend_ini_set_if_placeholder_or_missing "$M17_CONFIG_FILE" usrp listen_port "$listen"
-        backend_ini_set_if_placeholder_or_missing "$M17_CONFIG_FILE" usrp send_port "$send"
+        backend_ini_set_if_placeholder_or_missing "$M17_CONFIG_FILE" native_audio usrp_host "$host"
+        backend_ini_set_if_placeholder_or_missing "$M17_CONFIG_FILE" native_audio usrp_listen_port "$listen"
+        backend_ini_set_if_placeholder_or_missing "$M17_CONFIG_FILE" native_audio usrp_send_port "$send"
     fi
 
     chmod 0640 "$M17_CONFIG_FILE"
@@ -1504,90 +1259,7 @@ sync_m17d_config_from_system_if_safe() {
 }
 
 create_ipsc3d_config_example_if_missing() {
-    if [[ ! -f "$IPSC3_CONFIG_EXAMPLE" ]]; then
-        log "Creating starter ipsc3d.ini.example..."
-        mkdir -p "$IPSC3_CONFIG_DIR"
-        cat > "$IPSC3_CONFIG_EXAMPLE" <<'EOFIPSC3INI'
-[general]
-log_file = /var/www/html/alltune2/logs/ipsc3d.log
-
-[logging]
-# Packet-level DMRD diagnostics are disabled during normal operation.
-packet_debug = false
-
-[identity]
-callsign = YOURCALL
-dmr_id = YOUR_DMR_ID
-hotspot_radio_id = YOUR_HOTSPOT_ID
-
-[ipsc3]
-host = us.ipsc3.net
-port = 55555
-security_key = PASSWORD
-startup_tg = 777
-default_slot = 1
-options = 
-server = us
-
-[behavior]
-receive_timeout_ms = 1000
-keepalive_seconds = 5
-protocol_assert_seconds = 30
-soft_refresh_trigger_missed = 2
-max_missed = 5
-reconnect_delay_seconds = 5
-
-[network]
-local_bind_port = 0
-
-[tlv]
-rx_port = 31103
-tx_host = 127.0.0.1
-tx_port = 31100
-timeout_ms = 500
-inbound_slot = 2
-
-[private_node]
-enabled = true
-asterisk_bin = /usr/sbin/asterisk
-mynode = YOUR_ALLSTAR_NODE
-private_node = YOUR_PRIVATE_NODE
-autoload_mode = transceive
-
-[mmdvm]
-slots = 4
-
-[server_us]
-label = US IPSC3
-host = us.ipsc3.net
-port = 55555
-security_key = PASSWORD
-
-[server_vk]
-label = VKDMR Australia
-host = ipsc3.vkdmr.com
-port = 55555
-security_key = PASSWORD
-
-[server_freedmr_uk]
-label = FreeDMR UK
-host = ipsc3.freedmr.uk
-port = 55555
-security_key = PASSWORD
-
-[server_uk]
-label = UK IPSC3
-host = uk.ipsc3.net
-port = 55555
-security_key = PASSWORD
-
-[server_nz]
-label = New Zealand IPSC3
-host = zl.ipsc3.net
-port = 55555
-security_key = PASSWORD
-EOFIPSC3INI
-    fi
+    [[ -f "$IPSC3_CONFIG_EXAMPLE" ]] || fail "Required IPSC3D config example is missing: $IPSC3_CONFIG_EXAMPLE"
     chmod 0644 "$IPSC3_CONFIG_EXAMPLE"
     chown root:root "$IPSC3_CONFIG_EXAMPLE"
 }
@@ -1597,7 +1269,7 @@ create_ipsc3d_config_if_missing() {
     if [[ -f "$IPSC3_CONFIG_FILE" ]]; then
         log "Live ipsc3d.ini already exists. Preserving current values."
     elif [[ -f "$IPSC3_CONFIG_EXAMPLE" ]]; then
-        cp -f "$IPSC3_CONFIG_EXAMPLE" "$IPSC3_CONFIG_FILE"
+        install -m 0640 -o root -g "$WEB_GROUP" "$IPSC3_CONFIG_EXAMPLE" "$IPSC3_CONFIG_FILE"
         IPSC3_CONFIG_CREATED_THIS_RUN=1
     else
         fail "Neither $IPSC3_CONFIG_FILE nor $IPSC3_CONFIG_EXAMPLE exists."
@@ -1624,6 +1296,66 @@ sync_ipsc3d_config_from_system_if_safe() {
 
     chmod 0640 "$IPSC3_CONFIG_FILE"
     chown root:"$WEB_GROUP" "$IPSC3_CONFIG_FILE"
+}
+
+migrate_backend_configs_if_needed() {
+    local specs=(
+        "bmtd|$BMTD_CONFIG_FILE|$BMTD_CONFIG_EXAMPLE"
+        "tgifd|$TGIF_CONFIG_FILE|$TGIF_CONFIG_EXAMPLE"
+        "m17d|$M17_CONFIG_FILE|$M17_CONFIG_EXAMPLE"
+        "ipsc3d|$IPSC3_CONFIG_FILE|$IPSC3_CONFIG_EXAMPLE"
+    )
+    local spec kind live example result needs=0
+
+    [[ -f "$BACKEND_CONFIG_MIGRATOR" ]] || fail "Backend config migrator missing: $BACKEND_CONFIG_MIGRATOR"
+
+    # Dry-run first. A no-op setup creates no migration backup and does not
+    # rewrite already-current configs.
+    for spec in "${specs[@]}"; do
+        IFS='|' read -r kind live example <<<"$spec"
+        result="$(python3 "$BACKEND_CONFIG_MIGRATOR" --check "$live" "$example" "$kind")" || \
+            fail "Backend config migration preflight failed for $kind."
+        [[ "$result" == "NEEDS_MIGRATION" ]] && needs=1
+    done
+
+    [[ "$needs" -eq 1 ]] || {
+        log "Backend configs already match the current schema."
+        return 0
+    }
+
+    local stamp backup_root
+    stamp="$(date +%Y%m%d-%H%M%S)"
+    backup_root="$BACKUP_ROOT/BACKEND-CONFIG-MIGRATION-$stamp"
+    mkdir -p "$backup_root"
+    chmod 0700 "$backup_root"
+
+    for spec in "${specs[@]}"; do
+        IFS='|' read -r kind live example <<<"$spec"
+        cp -a "$live" "$backup_root/$(basename "$live").before"
+    done
+
+    local failed=0
+    for spec in "${specs[@]}"; do
+        IFS='|' read -r kind live example <<<"$spec"
+        if ! python3 "$BACKEND_CONFIG_MIGRATOR" "$live" "$example" "$kind" >/dev/null; then
+            failed=1
+            break
+        fi
+    done
+
+    if [[ "$failed" -ne 0 ]]; then
+        for spec in "${specs[@]}"; do
+            IFS='|' read -r kind live example <<<"$spec"
+            if [[ -f "$backup_root/$(basename "$live").before" ]]; then
+                cp -a "$backup_root/$(basename "$live").before" "$live"
+            fi
+        done
+        fail "Backend config migration failed; all four private configs were restored from $backup_root."
+    fi
+
+    chmod 0640 "$BMTD_CONFIG_FILE" "$TGIF_CONFIG_FILE" "$M17_CONFIG_FILE" "$IPSC3_CONFIG_FILE"
+    chown root:"$WEB_GROUP" "$BMTD_CONFIG_FILE" "$TGIF_CONFIG_FILE" "$M17_CONFIG_FILE" "$IPSC3_CONFIG_FILE"
+    quiet_detail "Backend config migration backup: $backup_root"
 }
 
 check_ini_example_schema_required() {
@@ -1666,6 +1398,32 @@ check_ipsc3d_config_content() {
     check_ini_example_schema_required "$IPSC3_CONFIG_FILE" "$IPSC3_CONFIG_EXAMPLE" IPSC3D || fail "IPSC3D config schema validation failed."
 }
 
+validate_release_binary() {
+    local binary="$1" machine="$2"
+    python3 - "$binary" "$machine" <<'PYELF'
+import sys, struct
+from pathlib import Path
+p = Path(sys.argv[1])
+try:
+    with p.open('rb') as f: h = f.read(64)
+    assert len(h) == 64 and h[:6] == b'\x7fELF\x02\x01'
+    typ, machine = struct.unpack_from('<HH', h, 16)
+    assert typ in (2, 3) and machine == int(sys.argv[2])
+except (OSError, AssertionError, ValueError, struct.error):
+    raise SystemExit('Missing or invalid architecture ELF binary: ' + str(p)) from None
+PYELF
+}
+
+validate_release_binaries() {
+    local binary
+    for binary in "$BMTD_BINARY_ARM" "$TGIF_BINARY_ARM" "$M17_BINARY_ARM" "$IPSC3_BINARY_ARM"; do
+        validate_release_binary "$binary" 183 || fail "ARM64 payload validation failed."
+    done
+    for binary in "$BMTD_BINARY_AMD" "$TGIF_BINARY_AMD" "$M17_BINARY_AMD" "$IPSC3_BINARY_AMD"; do
+        validate_release_binary "$binary" 62 || fail "AMD64 payload validation failed."
+    done
+}
+
 prepare_native_binary() {
     local label="$1" helper="$2" binary="$3"
     [[ -f "$helper" ]] || fail "$label helper not found: $helper"
@@ -1684,18 +1442,23 @@ prepare_native_binary() {
 prepare_m17d_binary() { prepare_native_binary M17D "$M17_HELPER" "$M17_BINARY"; }
 prepare_ipsc3d_binary() { prepare_native_binary IPSC3D "$IPSC3_HELPER" "$IPSC3_BINARY"; }
 
+backend_process_running() {
+    local binary="$1" link exe
+    for link in /proc/[0-9]*/exe; do
+        exe="$(readlink "$link" 2>/dev/null)" || continue
+        if [[ "$exe" == "$binary" || "$exe" == "$binary (deleted)" ]]; then return 0; fi
+    done
+    return 1
+}
+
 stop_existing_native_backend() {
     local label="$1" helper="$2" selected="$3" arm="$4" amd="$5"
-    if [[ -x "$helper" ]]; then "$helper" stop >/dev/null 2>&1 || true; fi
-    for binary in "$selected" "$arm" "$amd"; do
-        [[ -n "$binary" ]] && pkill -f "$binary" >/dev/null 2>&1 || true
-    done
-    sleep 1
-    for binary in "$selected" "$arm" "$amd"; do
-        if [[ -n "$binary" ]] && pgrep -f "$binary" >/dev/null 2>&1; then
-            fail "$label process is still running after stop attempt: $binary"
-        fi
-    done
+    if ! backend_process_running "$arm" && ! backend_process_running "$amd"; then return 0; fi
+    [[ -x "$helper" ]] || fail "$label is running but its stop helper is unavailable."
+    "$helper" stop >/dev/null 2>&1 || fail "$label stop failed; disconnect before retrying setup."
+    if backend_process_running "$arm" || backend_process_running "$amd"; then
+        fail "$label remains active after stop; disconnect before retrying setup."
+    fi
 }
 
 stop_existing_m17d_if_running() { stop_existing_native_backend M17D "$M17_HELPER" "$M17_BINARY" "$M17_BINARY_ARM" "$M17_BINARY_AMD"; }
@@ -1735,28 +1498,7 @@ check_bmtd_binary() {
     log "BMTD binary exists: $BMTD_BINARY"
 }
 
-stop_existing_bmtd_if_running() {
-    log "Stopping any active BMTD instance before runtime/config update..."
-
-    if [[ -x "$BMTD_HELPER" ]]; then
-        "$BMTD_HELPER" stop >/dev/null 2>&1 || true
-    fi
-
-    for binary in "$BMTD_BINARY" "$BMTD_BINARY_ARM" "$BMTD_BINARY_AMD"; do
-        if [[ -n "$binary" ]]; then
-            pkill -f "$binary" >/dev/null 2>&1 || true
-        fi
-    done
-    sleep 1
-
-    for binary in "$BMTD_BINARY" "$BMTD_BINARY_ARM" "$BMTD_BINARY_AMD"; do
-        if [[ -n "$binary" ]] && pgrep -f "$binary" >/dev/null 2>&1; then
-            fail "BMTD process is still running after stop attempt: $binary"
-        fi
-    done
-
-    log "No active BMTD process remains."
-}
+stop_existing_bmtd_if_running() { stop_existing_native_backend BMTD "$BMTD_HELPER" "$BMTD_BINARY" "$BMTD_BINARY_ARM" "$BMTD_BINARY_AMD"; }
 
 prepare_tgifd_binary() {
     log "Checking shipped TGIFD binary..."
@@ -1792,28 +1534,7 @@ check_tgifd_binary() {
     log "TGIFD binary exists: $TGIF_BINARY"
 }
 
-stop_existing_tgifd_if_running() {
-    log "Stopping any active TGIFD instance before rebuild/config update..."
-
-    if [[ -x "$TGIF_HELPER" ]]; then
-        "$TGIF_HELPER" stop >/dev/null 2>&1 || true
-    fi
-
-    for binary in "$TGIF_BINARY" "$TGIF_BINARY_ARM" "$TGIF_BINARY_AMD"; do
-        if [[ -n "$binary" ]]; then
-            pkill -f "$binary" >/dev/null 2>&1 || true
-        fi
-    done
-    sleep 1
-
-    for binary in "$TGIF_BINARY" "$TGIF_BINARY_ARM" "$TGIF_BINARY_AMD"; do
-        if [[ -n "$binary" ]] && pgrep -f "$binary" >/dev/null 2>&1; then
-            fail "TGIFD process is still running after stop attempt: $binary"
-        fi
-    done
-
-    log "No active TGIFD process remains."
-}
+stop_existing_tgifd_if_running() { stop_existing_native_backend TGIFD "$TGIF_HELPER" "$TGIF_BINARY" "$TGIF_BINARY_ARM" "$TGIF_BINARY_AMD"; }
 
 
 
@@ -1832,6 +1553,7 @@ check_required_repo_files() {
         "$APP_DIR/app/Support/Config.php"
         "$STATUS_CACHE_HELPER"
         "$STATUS_CACHE_REFRESH"
+        "$BACKEND_CONFIG_MIGRATOR"
         "$APP_DIR/api/connect.php"
         "$APP_DIR/api/status.php"
         "$APP_DIR/api/direct_link.php"
@@ -1973,11 +1695,11 @@ set_permissions() {
     )
     local dir
     for dir in "${readonly_dirs[@]}"; do
-        set_tree_mode_and_owner "$dir" 0755 0644 root root
+        set_tree_mode_and_owner "$dir" 0755 0644 root root "$dir/config"
     done
 
     if [[ -d "$TGIF_DIR" ]]; then
-        set_tree_mode_and_owner "$TGIF_DIR" 0755 0644 root root
+        set_tree_mode_and_owner "$TGIF_DIR" 0755 0644 root root "$TGIF_CONFIG_DIR"
     fi
 
     local top_level_files=(
@@ -2055,6 +1777,9 @@ set_permissions() {
 
     chmod 0644 "$STATUS_CACHE_REFRESH"
     chown root:root "$STATUS_CACHE_REFRESH"
+
+    chmod 0755 "$BACKEND_CONFIG_MIGRATOR"
+    chown root:root "$BACKEND_CONFIG_MIGRATOR"
 
     chmod 0664 "$FAVORITES_FILE"
     chown "$WEB_USER":"$WEB_GROUP" "$FAVORITES_FILE"
@@ -2751,6 +2476,7 @@ for path in paths:
         continue
 
     restore_items[str(path)] = text
+    restore_file.write_text(json.dumps(restore_items))
     path.write_text(''.join(new_lines))
     changed.append(str(path))
 
@@ -2765,9 +2491,15 @@ if not changed:
     print('NO_CHANGES')
 PYAPACHE
 )"; then
-        quiet_detail "Apache access log filter patch helper failed. Leaving Apache config unchanged."
+        python3 - "$restore_file" <<'PYFAILRESTORE'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if p.stat().st_size:
+    for name, content in json.loads(p.read_text()).items():
+        pathlib.Path(name).write_text(content)
+PYFAILRESTORE
         rm -f "$restore_file"
-        return
+        fail "Apache access log filter helper failed; recorded site changes restored."
     fi
 
     if [[ "$patch_output" == *"SKIPPED"* ]]; then
@@ -2927,21 +2659,21 @@ check_tgif_helper_cli() {
             log "TGIFD helper root CLI status check returned JSON."
         else
             quiet_detail "TGIFD helper root CLI status check returned unexpected output."
-            quiet_detail "$output"
+            quiet_detail "Helper response omitted to protect private settings."
         fi
     else
         quiet_detail "TGIFD helper root CLI status check returned a non-zero status."
-        quiet_detail "$output"
+        quiet_detail "Helper response omitted to protect private settings."
     fi
 
     if output="$(sudo -u "$WEB_USER" sudo -n "$TGIF_HELPER" status 2>&1)"; then
         if helper_status_output_has_action_status "$output"; then
             log "TGIFD helper web-user sudo status check returned JSON."
         else
-            fail "TGIFD helper web-user sudo check returned unexpected output: $output"
+            fail "TGIFD helper web-user sudo check returned unexpected output (private content omitted)."
         fi
     else
-        fail "TGIFD helper web-user sudo check failed. Verify $TGIF_HELPER_SUDOERS_FILE. Output: $output"
+        fail "TGIFD helper web-user sudo check failed. Verify $TGIF_HELPER_SUDOERS_FILE. Output omitted to protect private settings."
     fi
 }
 
@@ -2955,21 +2687,21 @@ check_bmtd_helper_cli() {
             log "BMTD helper root CLI status check returned JSON."
         else
             quiet_detail "BMTD helper root CLI status check returned unexpected output."
-            quiet_detail "$output"
+            quiet_detail "Helper response omitted to protect private settings."
         fi
     else
         quiet_detail "BMTD helper root CLI status check returned a non-zero status."
-        quiet_detail "$output"
+        quiet_detail "Helper response omitted to protect private settings."
     fi
 
     if output="$(sudo -u "$WEB_USER" sudo -n "$BMTD_HELPER" status 2>&1)"; then
         if helper_status_output_has_action_status "$output"; then
             log "BMTD helper web-user sudo status check returned JSON."
         else
-            fail "BMTD helper web-user sudo check returned unexpected output: $output"
+            fail "BMTD helper web-user sudo check returned unexpected output (private content omitted)."
         fi
     else
-        fail "BMTD helper web-user sudo check failed. Verify $BMTD_HELPER_SUDOERS_FILE. Output: $output"
+        fail "BMTD helper web-user sudo check failed. Verify $BMTD_HELPER_SUDOERS_FILE. Output omitted to protect private settings."
     fi
 }
 
@@ -2982,14 +2714,14 @@ check_native_helper_cli() {
         return 0
     fi
     if output="$(sudo "$helper" status 2>&1)"; then
-        helper_status_output_has_action_status "$output" || quiet_detail "$label root helper status returned non-standard output: $output"
+        helper_status_output_has_action_status "$output" || quiet_detail "$label root helper status returned non-standard output (private content omitted)."
     else
-        quiet_detail "$label root helper status returned non-zero: $output"
+        quiet_detail "$label root helper status returned non-zero (private content omitted)."
     fi
     if output="$(sudo -u "$WEB_USER" sudo -n "$helper" status 2>&1)"; then
-        helper_status_output_has_action_status "$output" || fail "$label helper web-user sudo check returned unexpected output: $output"
+        helper_status_output_has_action_status "$output" || fail "$label helper web-user sudo check returned unexpected output (private content omitted)."
     else
-        fail "$label helper web-user sudo check failed. Verify $sudoers_file. Output: $output"
+        fail "$label helper web-user sudo check failed. Verify $sudoers_file. Output omitted to protect private settings."
     fi
 }
 
@@ -3133,6 +2865,7 @@ main() {
     check_bmtd_helper_local_paths
 
     step "Checking native backend binaries..."
+    validate_release_binaries
     prepare_bmtd_binary
     prepare_tgifd_binary
     prepare_m17d_binary
@@ -3160,7 +2893,6 @@ main() {
     create_m17d_config_example_if_missing
     create_m17d_config_if_missing
     sync_m17d_config_from_system_if_safe
-    ensure_m17d_audio_defaults_if_missing
     create_ipsc3d_config_example_if_missing
     create_ipsc3d_config_if_missing
     sync_ipsc3d_config_from_system_if_safe
@@ -3170,6 +2902,9 @@ main() {
     stop_existing_tgifd_if_running
     stop_existing_m17d_if_running
     stop_existing_ipsc3d_if_running
+
+    step "Migrating native backend configs when required..."
+    migrate_backend_configs_if_needed
 
     step "Applying permissions and sudoers..."
     set_permissions

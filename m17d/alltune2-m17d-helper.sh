@@ -50,13 +50,19 @@ M17_HELPER_INI_PY
 M17_NODE="$(m17_ini_value private_node mynode 2>/dev/null || true)"
 M17_PRIVATE="$(m17_ini_value private_node private_node 2>/dev/null || true)"
 ASTERISK_BIN="$(m17_ini_value private_node asterisk_bin 2>/dev/null || true)"
+ASTERISK_BIN="${ASTERISK_BIN:-/usr/sbin/asterisk}"
 ANALOG_BRIDGE_SERVICE="$(m17_ini_value private_node analog_bridge_service 2>/dev/null || true)"
-USRP_LISTEN_PORT="$(m17_ini_value usrp listen_port 2>/dev/null || true)"
+ANALOG_BRIDGE_SERVICE="${ANALOG_BRIDGE_SERVICE:-analog_bridge}"
+USRP_LISTEN_PORT="$(m17_ini_value native_audio usrp_listen_port 2>/dev/null || m17_ini_value usrp listen_port 2>/dev/null || true)"
 
 READY_FILE="$(m17_ini_value runtime ready_file 2>/dev/null || true)"
 RETUNE_FILE="$(m17_ini_value runtime retune_file 2>/dev/null || true)"
 RETUNE_ACK_FILE="$(m17_ini_value runtime retune_ack_file 2>/dev/null || true)"
 STATE_FILE="$(m17_ini_value runtime state_file 2>/dev/null || true)"
+READY_FILE="${READY_FILE:-/run/alltune2-m17-ready}"
+RETUNE_FILE="${RETUNE_FILE:-/run/alltune2-m17-retune}"
+RETUNE_ACK_FILE="${RETUNE_ACK_FILE:-/run/alltune2-m17-retune-ack}"
+STATE_FILE="${STATE_FILE:-/var/www/html/alltune2/run/alltune2-m17d.state}"
 
 [[ "$M17_NODE" =~ ^[0-9]+$ ]] || {
   echo "M17D mynode missing or invalid in $M17D_CONFIG" >&2
@@ -69,7 +75,7 @@ STATE_FILE="$(m17_ini_value runtime state_file 2>/dev/null || true)"
 }
 
 [[ -x "$ASTERISK_BIN" ]] || {
-  echo "M17D asterisk_bin missing or invalid in $M17D_CONFIG" >&2
+  echo "M17D Asterisk binary missing or invalid: $ASTERISK_BIN" >&2
   exit 1
 }
 
@@ -83,11 +89,6 @@ STATE_FILE="$(m17_ini_value runtime state_file 2>/dev/null || true)"
   exit 1
 }
 
-[[ -n "$READY_FILE" && -n "$RETUNE_FILE" &&
-   -n "$RETUNE_ACK_FILE" && -n "$STATE_FILE" ]] || {
-  echo "M17D runtime paths are incomplete in $M17D_CONFIG" >&2
-  exit 1
-}
 
 state_value(){
   local key="$1"

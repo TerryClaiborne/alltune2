@@ -244,6 +244,89 @@ function ipsc3d_status_running(array $status): bool
     return !empty($status['ipsc3d_running']) || !empty($status['active']);
 }
 
+function process_matches_any_path(array $paths): bool
+{
+    foreach ($paths as $path) {
+        $path = trim((string) $path);
+        if ($path === '') {
+            continue;
+        }
+        $output = trim(shell_run('pgrep -f -- ' . escapeshellarg($path) . ' 2>/dev/null || true'));
+        if ($output !== '') {
+            return true;
+        }
+    }
+    return false;
+}
+
+function m17d_process_present(): bool
+{
+    $base = dirname(__DIR__) . '/m17d/bin/';
+    return process_matches_any_path([
+        $base . 'm17d-arm64',
+        $base . 'm17amd64',
+    ]);
+}
+
+function ipsc3d_process_present(): bool
+{
+    $base = dirname(__DIR__) . '/ipsc3/bin/';
+    return process_matches_any_path([
+        $base . 'ipsc3d-arm64',
+        $base . 'ipsc3d-amd64',
+    ]);
+}
+
+/*
+ * Best-effort runtime probes for cross-network handoffs.
+ * A broken helper must not make an unrelated network depend on stale
+ * M17/IPSC3 state when the corresponding daemon is not even present.
+ * If a daemon process is present, fail closed and let its verified stop path
+ * own the transition.
+ */
+function m17d_runtime_status(): array
+{
+    $status = m17d_run('status');
+    if (!empty($status['ok'])) {
+        return $status;
+    }
+    if (!m17d_process_present()) {
+        return [
+            'ok' => true,
+            'active' => false,
+            'running' => false,
+            'ready' => false,
+            'target' => '',
+            'status_degraded' => true,
+            'message' => 'M17D helper status unavailable, but no M17D process is present.',
+        ];
+    }
+    $status['running'] = true;
+    $status['status_degraded'] = true;
+    return $status;
+}
+
+function ipsc3d_runtime_status(): array
+{
+    $status = ipsc3d_run('status');
+    if (!empty($status['ok'])) {
+        return $status;
+    }
+    if (!ipsc3d_process_present()) {
+        return [
+            'ok' => true,
+            'active' => false,
+            'ipsc3d_running' => false,
+            'target' => '',
+            'status_degraded' => true,
+            'message' => 'IPSC3D helper status unavailable, but no IPSC3D process is present.',
+        ];
+    }
+    $status['ipsc3d_running'] = true;
+    $status['status_degraded'] = true;
+    return $status;
+}
+
 function acquire_native_lifecycle_lock(): void
 {
     $lockPath = dirname(__DIR__) . '/run/alltune2-native-lifecycle.lock';
@@ -374,48 +457,157 @@ function actual_m17_private_link_mode(string $myNode, string $dvSwitchNode): str
     return '';
 }
 
-function enforce_m17_link_mode(string $myNode, string $dvSwitchNode, string $requestedMode): void
+/*
+ * Read the configured private link from Asterisk, not PHP session history.
+ * rpt lstats proves a direct established link. rpt nodes reports the mode;
+ * ASL3 intentionally omits local-monitor links from its ordinary link list.
+ * An established direct link omitted from a valid list is Local Monitor.
+ */
+function private_link_mode_from_cli(string $lstats, string $nodes, string $dvSwitchNode): string
 {
-    $requestedMode = normalize_autoload_dvswitch_mode($requestedMode);
-    $actualMode = actual_m17_private_link_mode($myNode, $dvSwitchNode);
-
-    if ($actualMode === $requestedMode) {
-        return;
+    if (stripos($lstats, 'CONNECT STATE') === false) {
+        return 'unknown';
     }
 
-    asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-    pause_seconds(0.5);
-
-    load_dvswitch_link($myNode, $dvSwitchNode, $requestedMode);
-    pause_seconds(0.5);
+    $direct = [];
+    foreach (preg_split('/\R/', $lstats) ?: [] as $line) {
+        $parts = preg_split('/\s+/', trim($line)) ?: [];
+        if (($parts[0] ?? '') === $dvSwitchNode) {
+            $direct[] = $parts;
+        }
+    }
+    if ($direct === []) {
+        return 'absent';
+    }
+    if (count($direct) !== 1) {
+        return 'connecting';
+    }
+    if (!in_array('ESTABLISHED', $direct[0], true)) {
+        return in_array('CONNECTING', $direct[0], true) ? 'connecting' : 'unknown';
+    }
+    if (preg_match('/^\*+\h*CONNECTED NODES\h*\*+\h*\R(.*)\z/msi', $nodes, $list) !== 1) {
+        return 'unknown';
+    }
+    $body = trim($list[1]);
+    if ($body === '') {
+        return 'unknown';
+    }
+    $codes = [];
+    if ($body !== '<NONE>') {
+        $tokens = preg_split('/[\s,]+/', $body, -1, PREG_SPLIT_NO_EMPTY) ?: [];
+        foreach ($tokens as $token) {
+            if (preg_match('/^[TRLC].+$/D', $token) !== 1) {
+                return 'unknown';
+            }
+            if (substr($token, 1) === $dvSwitchNode) {
+                $codes[] = $token[0];
+            }
+        }
+        // A truncated network list cannot prove that an omitted node is local.
+        if ($codes === [] && in_array('R000000', $tokens, true)) {
+            return 'unknown';
+        }
+    }
+    $codes = array_values(array_unique($codes));
+    if (count($codes) > 1) {
+        return 'connecting';
+    }
+    return match ($codes[0] ?? '') {
+        'T' => 'transceive',
+        'R' => 'monitor',
+        'L', '' => 'local_monitor',
+        'C' => 'connecting',
+        default => 'unknown',
+    };
 }
 
-function enforce_dvswitch_link_mode(string $myNode, string $dvSwitchNode, string $autoloadMode): void
+function read_private_link_mode(string $myNode, string $dvSwitchNode): string
 {
-    if ($myNode === '' || $dvSwitchNode === '') {
-        return;
+    if (!ctype_digit($myNode) || !ctype_digit($dvSwitchNode) || $myNode === $dvSwitchNode) {
+        return 'unknown';
     }
+    $prefix = '/usr/bin/timeout 3 sudo /usr/sbin/asterisk -rx ';
+    $lstats = shell_run($prefix . escapeshellarg("rpt lstats {$myNode}"));
+    $mode = private_link_mode_from_cli($lstats, '', $dvSwitchNode);
+    if ($mode !== 'unknown' || stripos($lstats, 'CONNECT STATE') === false) {
+        return $mode;
+    }
+    $nodes = shell_run($prefix . escapeshellarg("rpt nodes {$myNode}"));
+    $mode = private_link_mode_from_cli($lstats, $nodes, $dvSwitchNode);
+    if ($mode === 'local_monitor') {
+        // The local-monitor omission must not be mistaken for the short gap
+        // while app_rpt replaces an IAX link. Confirm that the direct link
+        // remains established after reading the mode list.
+        $lstats = shell_run($prefix . escapeshellarg("rpt lstats {$myNode}"));
+        $mode = private_link_mode_from_cli($lstats, $nodes, $dvSwitchNode);
+    }
+    return $mode;
+}
 
+function wait_private_link_mode(string $myNode, string $dvSwitchNode, ?string $expectedMode = null): string
+{
+    $deadline = microtime(true) + 4.0;
+    $actual = 'unknown';
+    for ($attempt = 0; $attempt < 21; ++$attempt) {
+        $actual = read_private_link_mode($myNode, $dvSwitchNode);
+        if ($actual === 'unknown'
+            || ($expectedMode === null && $actual !== 'connecting')
+            || ($expectedMode !== null && $actual === $expectedMode)) {
+            return $actual;
+        }
+        if (microtime(true) >= $deadline || $attempt === 20) {
+            break;
+        }
+        pause_seconds(0.2);
+    }
+    return $actual;
+}
+
+function private_link_mode_failure(string $message, string $actual, int $statusCode): never
+{
+    if (in_array($actual, ['transceive', 'local_monitor'], true)) {
+        $_SESSION['dvswitch_active_mode'] = $actual;
+    } else {
+        unset($_SESSION['dvswitch_active_mode']);
+    }
+    respond([
+        'ok' => false,
+        'status' => $message,
+        'status_text' => $message,
+        'dvswitch_active_mode' => (string) ($_SESSION['dvswitch_active_mode'] ?? ''),
+    ], $statusCode);
+}
+
+function enforce_dvswitch_link_mode(string $myNode, string $dvSwitchNode, string $autoloadMode, bool $requireExisting = false): void
+{
     $requestedMode = normalize_autoload_dvswitch_mode($autoloadMode);
-    $previousMode = normalize_autoload_dvswitch_mode((string) ($_SESSION['dvswitch_active_mode'] ?? ''));
+    $actual = wait_private_link_mode($myNode, $dvSwitchNode);
 
-    /*
-     * TGIFD is sensitive to unnecessary private-node reloads.
-     * If Transceive is requested and we were not previously in Local Monitor,
-     * leave the helper-created private-node link alone.
-     *
-     * Still reload when:
-     * - Local Monitor is requested
-     * - switching back from Local Monitor to Transceive
-     */
-    if ($requestedMode === 'transceive' && $previousMode !== 'local_monitor') {
-        return;
+    if ($actual === 'unknown' || $actual === 'connecting') {
+        private_link_mode_failure('ERROR: PRIVATE NODE LINK MODE COULD NOT BE VERIFIED', $actual, 503);
+    }
+    if ($requireExisting && $actual === 'absent') {
+        private_link_mode_failure('ERROR: PRIVATE NODE IS NOT CONNECTED', $actual, 409);
     }
 
-    asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-    pause_seconds(0.5);
-    load_dvswitch_link($myNode, $dvSwitchNode, $requestedMode);
-    pause_seconds(0.5);
+    if ($actual !== $requestedMode) {
+        // app_rpt handles replacement of an existing link on ilink 3/8.
+        // Do not issue a separate unlink, retune the network, or restart a backend.
+        // Protect against a delayed private-link-loss cleanup while it reconnects.
+        $_SESSION['private_node_grace_until'] = max(
+            (float) ($_SESSION['private_node_grace_until'] ?? 0), microtime(true) + 10.0
+        );
+        load_dvswitch_link($myNode, $dvSwitchNode, $requestedMode);
+        $actual = wait_private_link_mode($myNode, $dvSwitchNode, $requestedMode);
+        if ($actual !== $requestedMode) {
+            private_link_mode_failure('ERROR: PRIVATE NODE MODE SWITCH WAS NOT CONFIRMED', $actual, 503);
+        }
+    }
+
+    $_SESSION['dvswitch_active_mode'] = $requestedMode;
+    if (!$requireExisting) {
+        $_SESSION['dvswitch_autoloaded'] = true;
+    }
 }
 
 function dvswitch_tune(string $value): string
@@ -1020,7 +1212,7 @@ function disconnect_selected_dvswitch_link(string $myNode, string $dvSwitchNode)
     $lastMode = active_managed_dvswitch_mode();
     $dmrNetwork = normalize_mode((string) ($_SESSION['dmr_network'] ?? ''));
 
-    $hasDmrRuntime = $dmrNetwork === 'BM' || $dmrNetwork === 'TGIF';
+    $hasDmrRuntime = in_array($dmrNetwork, ['BM', 'TGIF', 'IPSC3'], true);
     $hasYsfRuntime = in_array($lastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true);
 
     if ($hasDmrRuntime || $hasYsfRuntime) {
@@ -1053,7 +1245,7 @@ function clear_dmr_active_state(): void
 
 function is_managed_dvswitch_session_mode(string $mode): bool
 {
-    return in_array(normalize_mode($mode), ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN', 'IPSC3'], true);
+    return in_array(normalize_mode($mode), ['BM', 'TGIF', 'IPSC3', 'M17', 'YSF', 'DSTAR', 'P25', 'NXDN'], true);
 }
 
 function set_managed_dvswitch_state(string $mode, string $target): void
@@ -1117,7 +1309,7 @@ function clear_runtime_targets(): void
 }
 
 /**
- * Cross only between the BMTD/TGIFD audio family and MMDVM digital modes.
+ * Cross only between the native DMR audio family and legacy MMDVM digital modes.
  * This is the same targeted teardown used by the working Disconnect DVSwitch
  * button. Do NOT use the broad Disconnect/Disconnect All path here.
  *
@@ -1128,7 +1320,7 @@ function clear_runtime_targets(): void
 function prepare_cross_family_dvswitch_handoff(string $incomingMode, string $myNode, string $dvSwitchNode): bool
 {
     $incoming = normalize_mode($incomingMode);
-    $incomingDmr = in_array($incoming, ['BM', 'TGIF'], true);
+    $incomingDmr = in_array($incoming, ['BM', 'TGIF', 'IPSC3'], true);
     $incomingMmdvm = in_array($incoming, ['YSF', 'DSTAR', 'P25', 'NXDN'], true);
     if (!$incomingDmr && !$incomingMmdvm) {
         return false;
@@ -1140,9 +1332,14 @@ function prepare_cross_family_dvswitch_handoff(string $incomingMode, string $myN
         $previous = 'BM';
     } elseif (tgifd_is_active()) {
         $previous = 'TGIF';
+    } else {
+        $ipsc3Status = ipsc3d_runtime_status();
+        if (ipsc3d_status_running($ipsc3Status)) {
+            $previous = 'IPSC3';
+        }
     }
 
-    $previousDmr = in_array($previous, ['BM', 'TGIF'], true);
+    $previousDmr = in_array($previous, ['BM', 'TGIF', 'IPSC3'], true);
     $previousMmdvm = in_array($previous, ['YSF', 'DSTAR', 'P25', 'NXDN'], true);
     if (!(($incomingDmr && $previousMmdvm) || ($incomingMmdvm && $previousDmr))) {
         return false;
@@ -1183,11 +1380,18 @@ function disconnect_dvswitch_runtime(string $myNode, string $dvSwitchNode): void
         return;
     }
 
+    $ipsc3Status = ipsc3d_runtime_status();
+    if (ipsc3d_status_running($ipsc3Status)) {
+        stop_ipsc3_and_verify();
+        clear_runtime_targets();
+        return;
+    }
+
     $lastMode = active_managed_dvswitch_mode();
     $dvswitchAutoloaded = !empty($_SESSION['dvswitch_autoloaded']);
     $dmrNetwork = normalize_mode((string) ($_SESSION['dmr_network'] ?? ''));
 
-    $hasDmrRuntime = $dmrNetwork === 'BM' || $dmrNetwork === 'TGIF';
+    $hasDmrRuntime = in_array($dmrNetwork, ['BM', 'TGIF', 'IPSC3'], true);
     $hasYsfRuntime = in_array($lastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true);
     $shouldDisconnectDvSwitchNode = $dvSwitchNode !== '' && (
         $dvswitchAutoloaded ||
@@ -1246,9 +1450,16 @@ function disconnect_only_dvswitch_link(string $myNode, string $dvSwitchNode): vo
         return;
     }
 
+    $ipsc3Status = ipsc3d_runtime_status();
+    if (ipsc3d_status_running($ipsc3Status)) {
+        stop_ipsc3_and_verify();
+        clear_runtime_targets();
+        return;
+    }
+
     $lastMode = active_managed_dvswitch_mode();
     $dmrNetwork = normalize_mode((string) ($_SESSION['dmr_network'] ?? ''));
-    $hasDmrRuntime = $dmrNetwork === 'BM' || $dmrNetwork === 'TGIF';
+    $hasDmrRuntime = in_array($dmrNetwork, ['BM', 'TGIF', 'IPSC3'], true);
     $hasYsfRuntime = in_array($lastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true);
 
     if ($hasDmrRuntime || $hasYsfRuntime) {
@@ -1337,10 +1548,10 @@ function session_forces_private_node(): bool
     $dmrNetwork = normalize_mode((string) ($_SESSION['dmr_network'] ?? ''));
     $dmrActiveNetwork = normalize_mode((string) ($_SESSION['dmr_active_network'] ?? ''));
 
-    return in_array($selectedMode, ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN'], true)
-        || in_array($lastMode, ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN'], true)
-        || in_array($dmrNetwork, ['BM', 'TGIF'], true)
-        || in_array($dmrActiveNetwork, ['BM', 'TGIF'], true)
+    return is_managed_dvswitch_session_mode($selectedMode)
+        || is_managed_dvswitch_session_mode($lastMode)
+        || in_array($dmrNetwork, ['BM', 'TGIF', 'IPSC3'], true)
+        || in_array($dmrActiveNetwork, ['BM', 'TGIF', 'IPSC3'], true)
         || !empty($_SESSION['dmr_ready'])
         || !empty($_SESSION['dvswitch_autoloaded']);
 }
@@ -1381,6 +1592,54 @@ $request = request_data();
 
 $action = strtolower(trim((string) ($request['action'] ?? $request['action_type'] ?? '')));
 $rawTarget = trim((string) ($request['target'] ?? $request['tgNum'] ?? ''));
+
+/* A private-node row mode change is not a network Connect or retune. */
+if ($action === 'switch_private_mode') {
+    $myNode = trim($config->getString('MYNODE', ''));
+    $dvSwitchNode = trim($config->getString('DVSWITCH_NODE', ''));
+    $selectedNode = trim((string) ($request['selected_node'] ?? ''));
+    $requestedMode = trim((string) ($request['link_mode'] ?? ''));
+    if (!ctype_digit($myNode) || !ctype_digit($dvSwitchNode) || $myNode === $dvSwitchNode
+        || $selectedNode !== $dvSwitchNode
+        || !in_array($requestedMode, ['transceive', 'local_monitor'], true)) {
+        respond(['ok' => false, 'status_text' => 'ERROR: INVALID PRIVATE NODE MODE REQUEST'], 422);
+    }
+
+    acquire_native_lifecycle_lock();
+    enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $requestedMode, true);
+    $_SESSION['autoload_dvswitch_mode'] = $requestedMode;
+    $label = $requestedMode === 'local_monitor' ? 'LOCAL MONITOR' : 'TRANSCEIVE';
+    $message = 'SWITCHED: DVSWITCH LINK TO ' . $label;
+    // Preserve the active network/target and its last_status. The row action
+    // must never change IPSC3 server/slot, tune a TG, or announce a new network.
+    respond([
+        'ok' => true,
+        'status' => $message,
+        'status_text' => $message,
+        'autoload_dvswitch_mode' => $requestedMode,
+        'dvswitch_active_mode' => $requestedMode,
+    ]);
+}
+
+/*
+ * TEMPORARY BM REQUEST TRACE
+ * Diagnostic only: no behavior changes.
+ */
+@file_put_contents(
+    dirname(__DIR__) . '/logs/connect-request-debug.log',
+    sprintf(
+        "%s pid=%d action=%s mode=%s target=%s selected=%s last=%s dmr=%s\n",
+        date('Y-m-d H:i:s.u'),
+        getmypid(),
+        (string) ($request['action'] ?? $request['action_type'] ?? ''),
+        (string) ($request['mode'] ?? ''),
+        $rawTarget,
+        (string) ($_SESSION['selected_mode'] ?? ''),
+        (string) ($_SESSION['last_mode'] ?? ''),
+        (string) ($_SESSION['dmr_active_network'] ?? '')
+    ),
+    FILE_APPEND | LOCK_EX
+);
 $ipsc3Slot = trim((string) ($request['ipsc3_slot'] ?? '1'));
 $ipsc3Server = strtolower(trim((string) ($request['ipsc3_server'] ?? ($_SESSION['ipsc3_server'] ?? 'us'))));
 
@@ -1421,7 +1680,7 @@ if ($mode === 'ASL') {
     $_SESSION['selected_mode'] = $mode;
 }
 
-if (in_array($mode, ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN', 'IPSC3'], true)) {
+if (is_managed_dvswitch_session_mode($mode)) {
     $_SESSION['autoload_dvswitch'] = true;
 }
 
@@ -1470,6 +1729,120 @@ if (
     respond(session_payload('ERROR: INVALID ACTION'), 400);
 }
 
+/*
+ * ALLTUNE2 BM SAME-NETWORK FAST RETUNE
+ *
+ * A live BMTD instance already owns the native BM audio path.  A BM->BM
+ * talkgroup change must not walk through M17/IPSC3/cross-network recovery.
+ * Keep the lifecycle lock for concurrency protection, tune BMTD in place,
+ * update normal AllTune2 session state, then return immediately.
+ *
+ * If BMTD is not already active, fall through unchanged to the normal
+ * cross-network/fresh-start BM path below.
+ */
+if ($action === 'connect' && $mode === 'BM') {
+    $bmFastTarget = trim($rawTarget);
+
+    if (
+        $bmFastTarget === '' ||
+        preg_match('/^[0-9]{1,7}#?$/', $bmFastTarget) !== 1
+    ) {
+        respond(
+            session_payload(
+                'ERROR: INVALID BRANDMEISTER TALKGROUP',
+                ['ok' => false]
+            ),
+            422
+        );
+    }
+
+    $bmFastHelper =
+        '/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh';
+
+    if (is_file($bmFastHelper)) {
+        $bmFastStatusRaw = trim(
+            shell_run(
+                'sudo ' .
+                escapeshellarg($bmFastHelper) .
+                ' status'
+            )
+        );
+
+        $bmFastStatus = json_decode($bmFastStatusRaw, true);
+
+        if (
+            is_array($bmFastStatus) &&
+            !empty($bmFastStatus['ok']) &&
+            !empty($bmFastStatus['active']) &&
+            !empty($bmFastStatus['bmtd_running'])
+        ) {
+            acquire_native_lifecycle_lock();
+
+            $bmFastRaw = trim(
+                shell_run(
+                    'sudo ' .
+                    escapeshellarg($bmFastHelper) .
+                    ' tune ' .
+                    escapeshellarg($bmFastTarget)
+                )
+            );
+
+            $bmFastResult = json_decode($bmFastRaw, true);
+
+            if (
+                !is_array($bmFastResult) ||
+                empty($bmFastResult['ok']) ||
+                empty($bmFastResult['active']) ||
+                empty($bmFastResult['bmtd_running'])
+            ) {
+                respond(
+                    session_payload(
+                        'ERROR: BMTD FAST RETUNE FAILED',
+                        [
+                            'ok' => false,
+                            'bmtd' => is_array($bmFastResult)
+                                ? $bmFastResult
+                                : ['raw_output' => $bmFastRaw],
+                        ]
+                    ),
+                    500
+                );
+            }
+
+            $_SESSION['selected_mode'] = 'BM';
+            $_SESSION['last_mode'] = 'BM';
+
+            $_SESSION['dmr_ready'] = true;
+            $_SESSION['dmr_network'] = 'BM';
+            $_SESSION['dmr_active_network'] = 'BM';
+            $_SESSION['dmr_active_target'] = $bmFastTarget;
+
+            set_managed_dvswitch_state(
+                'BM',
+                $bmFastTarget
+            );
+
+            if ($hasRealMyNode && $hasRealDvSwitchNode) {
+                enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
+            }
+
+            $_SESSION['last_status'] =
+                'CONNECTED: TG ' . $bmFastTarget . ' (BM)';
+
+            respond(
+                session_payload(
+                    $_SESSION['last_status'],
+                    [
+                        'ok' => true,
+                        'bmtd' => $bmFastResult,
+                        'fast_retune' => true,
+                    ]
+                )
+            );
+        }
+    }
+}
+
 if (in_array($action, ['connect', 'disconnect', 'disconnect_all', 'disconnect_dvswitch', 'private_node_lost_cleanup'], true)) {
     acquire_native_lifecycle_lock();
 }
@@ -1496,7 +1869,7 @@ if ($action === 'connect' && $mode === 'M17') {
     $previousDigital = active_managed_dvswitch_mode();
     $bmWasActive = bm_receive_is_active();
     $tgifWasActive = tgifd_is_active();
-    $ipsc3Status = require_ipsc3_status();
+    $ipsc3Status = ipsc3d_runtime_status();
     $m17Status = require_m17_status();
     $ipsc3WasRunning = ipsc3d_status_running($ipsc3Status);
     $ipsc3Handoff = $ipsc3WasRunning;
@@ -1514,10 +1887,9 @@ if ($action === 'connect' && $mode === 'M17') {
         stop_ipsc3_and_verify();
         $ipsc3WasRunning = false;
 
-        // IPSC3 is not part of the legacy six-network managed-mode list.
-        // Its helper has now stopped the daemon and must have removed the
-        // configured public/private link. Clear the old IPSC3 session/runtime
-        // state explicitly before M17 is allowed to start or be announced.
+        // IPSC3 is a first-class managed native backend. Its helper has
+        // stopped the daemon and removed the configured private link; clear
+        // the old runtime state before M17 is allowed to start or be announced.
         clear_runtime_targets();
         if ($hasRealMyNode && $hasRealDvSwitchNode && actual_m17_private_link_mode($myNode, $dvSwitchNode) !== '') {
             respond(session_payload(
@@ -1549,7 +1921,7 @@ if ($action === 'connect' && $mode === 'M17') {
         if (
             bm_receive_is_active() ||
             tgifd_is_active() ||
-            ipsc3d_status_running(require_ipsc3_status())
+            ipsc3d_status_running(ipsc3d_runtime_status())
         ) {
             respond(session_payload(
                 'ERROR: DIGITAL BACKEND STILL ACTIVE; M17 NOT STARTED',
@@ -1582,9 +1954,7 @@ if ($action === 'connect' && $mode === 'M17') {
     );
 
     if ($hasRealMyNode && $hasRealDvSwitchNode) {
-        enforce_m17_link_mode($myNode, $dvSwitchNode, $requestedLinkMode);
-        $_SESSION['dvswitch_active_mode'] = $requestedLinkMode;
-        $_SESSION['dvswitch_autoloaded'] = true;
+        enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $requestedLinkMode);
     }
 
     $_SESSION['selected_mode'] = 'M17';
@@ -1605,7 +1975,7 @@ if ($action === 'connect' && $mode === 'M17') {
     ]));
 }
 
-$m17Current = require_m17_status();
+$m17Current = m17d_runtime_status();
 if (m17d_status_running($m17Current)) {
     $selectedM17 = normalize_mode((string) ($_SESSION['selected_mode'] ?? '')) === 'M17';
 
@@ -1649,19 +2019,12 @@ if (m17d_status_running($m17Current)) {
     } elseif ($action === 'connect') {
         respond(session_payload('ERROR: M17 HANDOFF ACTION UNSUPPORTED', ['ok' => false]), 409);
     }
-} elseif (
-    $action === 'connect' &&
-    in_array($mode, ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN', 'IPSC3'], true) &&
-    empty($m17Current['audio_recovered'])
-) {
-    // A prior failed M17 EXIT/stop can leave the service gone but 34001
-    // unrecovered. Repair/verify that ownership before any destination starts.
-    stop_m17_and_verify_recovery();
 }
 
 /*
  * IPSC3D native backend control.
- * Uses the existing Analog_Bridge TLV path and configured private node.
+ * Native audio owns USRP directly; the helper/backend control channel handles
+ * tune/state independently of the legacy MMDVM_Bridge/Analog_Bridge audio path.
  * Analog_Bridge.ini is never changed here.
  */
 if ($action === 'connect' && $mode === 'IPSC3') {
@@ -1688,11 +2051,12 @@ if ($action === 'connect' && $mode === 'IPSC3') {
     $current = require_ipsc3_status();
     $alreadyActive = !empty($current['active']);
     $alreadyRunning = ipsc3d_status_running($current);
-    $m17BeforeIpsc3 = require_m17_status();
+    $m17BeforeIpsc3 = m17d_runtime_status();
 
     if (m17d_status_running($m17BeforeIpsc3)) {
-        stop_m17_and_verify_recovery();
-    } elseif (empty($m17BeforeIpsc3['audio_recovered'])) {
+        // Only a real running M17D instance owns an M17 recovery obligation.
+        // Inactive M17 audio_recovered state is not authoritative because BM,
+        // TGIF or IPSC3 may intentionally own the native USRP path.
         stop_m17_and_verify_recovery();
     }
 
@@ -1743,7 +2107,6 @@ if ($action === 'connect' && $mode === 'IPSC3') {
 
     if ($hasRealMyNode && $hasRealDvSwitchNode) {
         enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $requestedLinkMode);
-        $_SESSION['dvswitch_active_mode'] = $requestedLinkMode;
     }
 
     $_SESSION['selected_mode'] = 'IPSC3';
@@ -1772,7 +2135,7 @@ if ($action === 'connect' && $mode === 'IPSC3') {
     ));
 }
 
-$ipsc3Current = require_ipsc3_status();
+$ipsc3Current = ipsc3d_runtime_status();
 
 if (ipsc3d_status_running($ipsc3Current)) {
     if ($action === 'disconnect') {
@@ -1918,12 +2281,12 @@ if ($action === 'disconnect_all') {
      * not by whichever dashboard mode happens to be selected. M17/IPSC3 may
      * already have been stopped by their guarded blocks above.
      */
-    $m17Now = require_m17_status();
+    $m17Now = m17d_runtime_status();
     if (m17d_status_running($m17Now)) {
         stop_m17_and_verify_recovery();
     }
 
-    $ipsc3Now = require_ipsc3_status();
+    $ipsc3Now = ipsc3d_runtime_status();
     if (ipsc3d_status_running($ipsc3Now)) {
         stop_ipsc3_and_verify();
     }
@@ -2112,6 +2475,182 @@ if ($action === 'connect') {
      * rows and doubles the network-to-network wait. The checkbox remains global
      * for direct ASL/EchoLink Connect actions above.
      */
+
+    /*
+     * ALLTUNE2 NATIVE BMTD BM CONTROL
+     *
+     * BrandMeister is owned by the BMTD helper.  Intercept BM here so
+     * the older Analog_Bridge/STFU BM path below cannot take ownership.
+     *
+     * M17 and IPSC3 handoff/recovery has already occurred above this
+     * point.  The existing cross-family helper handles transitions from
+     * MMDVM-backed YSF/D-Star/P25/NXDN.  TGIFD is explicitly stopped
+     * because it shares the direct native DMR audio path with BMTD.
+     */
+    if ($mode === 'BM') {
+        $connectTarget = trim($rawTarget);
+
+        if (
+            $connectTarget === '' ||
+            preg_match('/^[0-9]{1,7}#?$/', $connectTarget) !== 1
+        ) {
+            $_SESSION['last_status'] =
+                'ERROR: INVALID BRANDMEISTER TALKGROUP';
+
+            respond(
+                session_payload(
+                    $_SESSION['last_status'],
+                    ['ok' => false]
+                ),
+                422
+            );
+        }
+
+        /*
+         * Cross from YSF/D-Star/P25/NXDN into the native-DMR family.
+         * This preserves the existing targeted handoff behavior rather
+         * than doing a broad AllStar/EchoLink disconnect.
+         */
+        prepare_cross_family_dvswitch_handoff(
+            'BM',
+            $myNode,
+            $dvSwitchNode
+        );
+
+        /*
+         * BMTD and TGIFD must never own the native DMR audio path at the
+         * same time.
+         */
+        if (tgifd_is_active()) {
+            $tgifStop = tgifd_stop();
+
+            if (
+                empty($tgifStop['ok']) ||
+                !empty($tgifStop['active'])
+            ) {
+                $_SESSION['last_status'] =
+                    'ERROR: FAILED TO STOP TGIFD FOR BM';
+
+                respond(
+                    session_payload(
+                        $_SESSION['last_status'],
+                        [
+                            'ok' => false,
+                            'tgifd' => $tgifStop,
+                        ]
+                    ),
+                    500
+                );
+            }
+        }
+
+        $bmHelper =
+            '/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh';
+
+        if (!is_file($bmHelper)) {
+            $_SESSION['last_status'] =
+                'ERROR: BMTD HELPER NOT INSTALLED';
+
+            respond(
+                session_payload(
+                    $_SESSION['last_status'],
+                    ['ok' => false]
+                ),
+                503
+            );
+        }
+
+        /*
+         * Same-network TG changes should use tune.  A fresh BM entry
+         * starts BMTD and lets its helper claim the native USRP path.
+         */
+        $bmAction =
+            bm_receive_is_active()
+                ? 'tune'
+                : 'start';
+
+        $command =
+            'sudo ' .
+            escapeshellarg($bmHelper) .
+            ' ' .
+            escapeshellarg($bmAction) .
+            ' ' .
+            escapeshellarg($connectTarget);
+
+        $bmRaw = trim(shell_run($command));
+        $bmResult = json_decode($bmRaw, true);
+
+        if (!is_array($bmResult)) {
+            $_SESSION['last_status'] =
+                'ERROR: BMTD HELPER RETURNED INVALID JSON';
+
+            respond(
+                session_payload(
+                    $_SESSION['last_status'],
+                    [
+                        'ok' => false,
+                        'bmtd_raw' => $bmRaw,
+                    ]
+                ),
+                500
+            );
+        }
+
+        if (
+            empty($bmResult['ok']) ||
+            empty($bmResult['active']) ||
+            empty($bmResult['bmtd_running'])
+        ) {
+            $_SESSION['last_status'] =
+                'ERROR: BMTD FAILED TO START/TUNE';
+
+            respond(
+                session_payload(
+                    $_SESSION['last_status'],
+                    [
+                        'ok' => false,
+                        'bmtd' => $bmResult,
+                    ]
+                ),
+                500
+            );
+        }
+
+        /*
+         * Keep the established AllTune2 runtime/session vocabulary so
+         * status.php and the dashboard know BM owns the digital session.
+         */
+        $_SESSION['selected_mode'] = 'BM';
+        $_SESSION['last_mode'] = 'BM';
+
+        $_SESSION['dmr_ready'] = true;
+        $_SESSION['dmr_network'] = 'BM';
+        $_SESSION['dmr_active_network'] = 'BM';
+        $_SESSION['dmr_active_target'] = $connectTarget;
+
+        set_managed_dvswitch_state(
+            'BM',
+            $connectTarget
+        );
+
+        if ($hasRealMyNode && $hasRealDvSwitchNode) {
+            enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
+        }
+
+        $_SESSION['last_status'] =
+            'CONNECTED: TG ' . $connectTarget . ' (BM)';
+
+        respond(
+            session_payload(
+                $_SESSION['last_status'],
+                [
+                    'ok' => true,
+                    'bmtd' => $bmResult,
+                ]
+            )
+        );
+    }
+
     if ($mode === 'YSF') {
         if (!$hasRealMyNode || !$hasRealDvSwitchNode) {
             $_SESSION['last_status'] = 'ERROR: YSF NOT CONFIGURED';
@@ -2119,7 +2658,6 @@ if ($action === 'connect') {
         }
 
         prepare_cross_family_dvswitch_handoff('YSF', $myNode, $dvSwitchNode);
-        $keepDvSwitchLinkLoaded = false;
 
         if (tgifd_is_active()) {
             $tgifStop = tgifd_stop();
@@ -2154,20 +2692,10 @@ if ($action === 'connect') {
                 if ($cleanupOutput !== '') {
                     pause_seconds(0.3);
                 }
-                $keepDvSwitchLinkLoaded = true;
-            } elseif ($currentLastMode === 'YSF') {
-                $keepDvSwitchLinkLoaded = true;
             }
         }
 
-        if (!$keepDvSwitchLinkLoaded) {
-            load_dvswitch_link($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
-            $_SESSION['dvswitch_active_mode'] = $autoloadDvSwitchMode;
-            pause_seconds(0.5);
-        } else {
-            enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
-            $_SESSION['dvswitch_active_mode'] = $autoloadDvSwitchMode;
-        }
+        enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
 
         ensure_mmdvm_bridge_active_for_managed_digital('YSF');
         ensure_ysfgateway_active_for_ysf();
@@ -2212,11 +2740,9 @@ if ($action === 'connect') {
             && in_array($mode, ['DSTAR', 'P25', 'NXDN'], true)
             && $currentDmrNetwork !== 'BM'
             && $currentDmrNetwork !== 'TGIF';
-        $keepDvSwitchLinkLoaded = false;
 
         if ($sameManagedDigitalMode) {
             enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
-            $_SESSION['dvswitch_active_mode'] = $autoloadDvSwitchMode;
 
             ensure_mmdvm_bridge_active_for_managed_digital($modeLabel);
 
@@ -2271,21 +2797,13 @@ if ($action === 'connect') {
                 if ($cleanupOutput !== '') {
                     pause_seconds(0.3);
                 }
-                $keepDvSwitchLinkLoaded = true;
-            } elseif ($currentDmrNetwork === 'BM' || $currentDmrNetwork === 'TGIF' || in_array($currentLastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true)) {
+            } elseif (in_array($currentDmrNetwork, ['BM', 'TGIF', 'IPSC3'], true) || in_array($currentLastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true)) {
                 disconnect_dvswitch_runtime($myNode, $dvSwitchNode);
                 clear_runtime_targets();
             }
         }
 
-        if (!$keepDvSwitchLinkLoaded) {
-            load_dvswitch_link($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
-            $_SESSION['dvswitch_active_mode'] = $autoloadDvSwitchMode;
-            pause_seconds(0.5);
-        } else {
-            enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
-            $_SESSION['dvswitch_active_mode'] = $autoloadDvSwitchMode;
-        }
+        enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
 
         ensure_mmdvm_bridge_active_for_managed_digital($modeLabel);
 
@@ -2306,74 +2824,8 @@ if ($action === 'connect') {
         respond(session_payload($_SESSION['last_status']));
     }
 
-    if ($mode === 'BM') {
-        if (!$hasRealMyNode || !$hasRealDvSwitchNode || !$hasRealBmPassword) {
-            $_SESSION['last_status'] = 'ERROR: BM NOT CONFIGURED';
-            respond(session_payload($_SESSION['last_status']), 500);
-        }
 
-        $connectTarget = $bmTarget;
-
-        if ($connectTarget === '') {
-            $_SESSION['last_status'] = 'ERROR: INVALID BM TG / PRIVATE';
-            respond(session_payload($_SESSION['last_status']), 422);
-        }
-
-        prepare_cross_family_dvswitch_handoff('BM', $myNode, $dvSwitchNode);
-        $currentDmrNetwork = normalize_mode((string) ($_SESSION['dmr_network'] ?? ''));
-        $currentLastMode = normalize_mode((string) ($_SESSION['last_mode'] ?? ''));
-
-        if (!bm_receive_is_active()) {
-            if (in_array($currentLastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true)) {
-                $cleanupOutput = cleanup_previous_managed_gateway_link($currentLastMode);
-                if ($cleanupOutput !== '') {
-                    pause_seconds(0.3);
-                }
-                clear_runtime_targets();
-            } elseif ($currentDmrNetwork === 'TGIF') {
-                disconnect_dvswitch_runtime($myNode, $dvSwitchNode);
-                clear_runtime_targets();
-            }
-        }
-
-        $bmResult = bm_receive_is_active()
-            ? bm_receive_tune($connectTarget)
-            : bm_receive_start($connectTarget);
-
-        if (empty($bmResult['ok'])) {
-            pause_seconds(0.5);
-            $bmStatus = bm_receive_status(true);
-            $bmStatusTarget = trim((string) ($bmStatus['target'] ?? ''));
-
-            if (!empty($bmStatus['active']) && ($bmStatusTarget === '' || $bmStatusTarget === $connectTarget)) {
-                $bmResult = $bmStatus;
-            } else {
-                $_SESSION['last_status'] = 'ERROR: BM RECEIVE FAILED';
-                respond(session_payload($_SESSION['last_status'], [
-                    'bm_receive' => $bmResult,
-                    'bm_receive_status' => $bmStatus,
-                ]), 500);
-            }
-        }
-
-        enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
-
-        $_SESSION['last_mode'] = 'BM';
-        $_SESSION['last_target'] = $connectTarget;
-        $_SESSION['pending_target'] = $connectTarget;
-        set_managed_dvswitch_state('BM', $connectTarget);
-        $_SESSION['pending_tg'] = $connectTarget;
-        $_SESSION['dmr_network'] = 'BM';
-        $_SESSION['dmr_ready'] = true;
-        $_SESSION['dmr_active_network'] = 'BM';
-        $_SESSION['dmr_active_target'] = $connectTarget;
-        $_SESSION['dvswitch_autoloaded'] = true;
-        $_SESSION['dvswitch_active_mode'] = $autoloadDvSwitchMode;
-        $_SESSION['private_node_grace_until'] = microtime(true) + 5.0;
-        $_SESSION['last_status'] = 'CONNECTED: TG ' . $connectTarget . ' (BM)';
-
-        respond(session_payload($_SESSION['last_status'], ['bm_receive' => $bmResult]));
-    }
+    /* BrandMeister is handled exclusively by the native BMTD branch above. */
 
     if ($mode === 'TGIF') {
         if (!$hasRealMyNode || !$hasRealDvSwitchNode) {
@@ -2441,9 +2893,6 @@ if ($action === 'connect') {
         }
 
         enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $autoloadDvSwitchMode);
-
-        $_SESSION['dvswitch_autoloaded'] = true;
-        $_SESSION['dvswitch_active_mode'] = $autoloadDvSwitchMode;
 
         $_SESSION['last_mode'] = 'TGIF';
         $_SESSION['last_target'] = $connectTarget;

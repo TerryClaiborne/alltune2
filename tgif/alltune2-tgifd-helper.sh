@@ -125,6 +125,21 @@ find_pid() {
   pgrep -af "$BIN_FILE $CFG_FILE" 2>/dev/null | awk '{print $1; exit}' || true
 }
 
+native_audio_enabled() {
+  local enabled
+  enabled="$(read_ini_value "native_audio" "enabled" "$CFG_FILE")"
+
+  case "${enabled,,}" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+restore_legacy_audio_path() {
+  systemctl restart md380-emu >/dev/null 2>&1 || true
+  systemctl restart analog_bridge >/dev/null 2>&1 || true
+}
+
 read_target() {
   read_ini_value "tgif" "startup_tg" "$CFG_FILE"
 }
@@ -327,10 +342,32 @@ tune_analog_bridge_target() {
 start_backend() {
   local target="$1"
   sync_from_alltune
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
-  systemctl restart analog_bridge >/dev/null 2>&1 || true
-  tune_analog_bridge_target "$target"
   stop_proc
+
+  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+
+  if native_audio_enabled; then
+    # Native TGIFD owns USRP directly.
+    systemctl stop analog_bridge >/dev/null 2>&1 || true
+    systemctl stop md380-emu >/dev/null 2>&1 || true
+
+    for _ in {1..20}; do
+      if ! ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
+        break
+      fi
+      sleep 0.05
+    done
+
+    if ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
+      restore_legacy_audio_path
+      fail_json "start" "USRP port 34001 is still occupied; native TGIFD not started." "$target" ""
+    fi
+  else
+    # Original TGIF bridge path.
+    systemctl restart analog_bridge >/dev/null 2>&1 || true
+    tune_analog_bridge_target "$target"
+  fi
+
   (
     cd "$TGIFD_DIR" || exit 1
     # TGIFD writes to log_file in tgifd.ini. Do not also redirect stdout/stderr
@@ -338,7 +375,12 @@ start_backend() {
     nohup "$BIN_FILE" "$CFG_FILE" >/dev/null 2>&1 &
   )
   local pid
-  pid="$(wait_for_pid)" || fail_json "start" "TGIFD failed to start. Check /var/www/html/alltune2/logs/tgifd.log." "$target"
+  if ! pid="$(wait_for_pid)"; then
+    if native_audio_enabled; then
+      restore_legacy_audio_path
+    fi
+    fail_json "start" "TGIFD failed to start. Check /var/www/html/alltune2/logs/tgifd.log." "$target"
+  fi
 
   write_state true "$target" "$pid"
 
@@ -383,8 +425,8 @@ tune_mode() {
   if [[ -z "$pid" ]]; then
     start_backend "$tg"
   fi
-  rxport="$(read_ini_value tlv rx_port "$CFG_FILE")"
-  [[ "$rxport" =~ ^[0-9]+$ ]] || fail_json "tune" "TGIFD TLV receive port unavailable." "$tg" "$pid"
+  rxport="$(read_tlv_rx_port)"
+  [[ "$rxport" =~ ^[0-9]+$ ]] || fail_json "tune" "TGIFD control receive port unavailable." "$tg" "$pid"
   send_tlv_tune "$tg" "$rxport"
   write_state true "$tg" "$pid"
   ok_json "tune" "TGIF talkgroup updated live." true "$tg" "$pid"
@@ -399,6 +441,12 @@ stop_mode() {
   # Do not restart mmdvm_bridge after TGIFD disconnect.
   # Other DVSwitch modes start mmdvm_bridge when they need it.
   systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+
+  # Native TGIFD temporarily owns USRP directly. Restore the normal
+  # Analog_Bridge/md380 path when TGIF releases ownership.
+  if native_audio_enabled; then
+    restore_legacy_audio_path
+  fi
 
   # Do not pass the old PID to status_json after stop. The process was
   # already stopped, so passing the stale PID made tgif_running report true.

@@ -120,7 +120,7 @@ function is_managed_digital_mode(string $mode): bool
 
 function is_managed_dvswitch_session_mode(string $mode): bool
 {
-    return in_array(normalize_mode($mode), ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN', 'IPSC3'], true);
+    return in_array(normalize_mode($mode), ['BM', 'TGIF', 'IPSC3', 'M17', 'YSF', 'DSTAR', 'P25', 'NXDN'], true);
 }
 
 function active_managed_dvswitch_mode(string $lastMode): string
@@ -1215,10 +1215,10 @@ function session_may_have_tgif_runtime(string $selectedMode, string $lastMode, s
 
 function session_forces_private_node(string $selectedMode, string $lastMode, string $dmrNetwork, string $dmrActiveNetwork, bool $dmrReady, bool $dvswitchAutoloaded): bool
 {
-    return in_array($selectedMode, ['BM', 'TGIF', 'YSF', 'DSTAR'], true)
-        || in_array($lastMode, ['BM', 'TGIF', 'YSF', 'DSTAR', 'P25', 'NXDN'], true)
-        || in_array($dmrNetwork, ['BM', 'TGIF'], true)
-        || in_array($dmrActiveNetwork, ['BM', 'TGIF'], true)
+    return is_managed_dvswitch_session_mode($selectedMode)
+        || is_managed_dvswitch_session_mode($lastMode)
+        || in_array($dmrNetwork, ['BM', 'TGIF', 'IPSC3'], true)
+        || in_array($dmrActiveNetwork, ['BM', 'TGIF', 'IPSC3'], true)
         || $dmrReady
         || $dvswitchAutoloaded;
 }
@@ -1252,8 +1252,8 @@ function managed_session_needs_configured_private_node(
     return $dvswitchLinkActive
         && (
             is_managed_dvswitch_session_mode($managedMode)
-            || in_array($dmrNetwork, ['BM', 'TGIF'], true)
-            || in_array($dmrActiveNetwork, ['BM', 'TGIF'], true)
+            || in_array($dmrNetwork, ['BM', 'TGIF', 'IPSC3'], true)
+            || in_array($dmrActiveNetwork, ['BM', 'TGIF', 'IPSC3'], true)
             || $dmrReady
             || !empty($bmReceive['active'])
             || !empty($tgifd['active'])
@@ -1395,7 +1395,7 @@ $tgifDefaults = [
 ];
 $tgifd = array_replace($tgifDefaults, StatusHelperCache::data('tgif') ?? []);
 
-$m17FallbackActive = $lastMode === 'M17';
+$m17FallbackActive = $managedDvSwitchMode === 'M17' || $lastMode === 'M17';
 $m17Helper = StatusHelperCache::data('m17') ?? [
     'ok' => $m17FallbackActive,
     'active' => $m17FallbackActive,
@@ -1557,6 +1557,22 @@ $allstarConnectedNodes = enrich_allstar_connected_nodes($allstarConnectedNodes);
 $privateNodeLinkChecked = trim($dvSwitchNode) !== '' && !empty($liveAllstar['available']);
 $privateNodeLinked = $privateNodeLinkChecked && allstar_links_contain_node($allstarConnectedNodes, $dvSwitchNode);
 
+// A live snapshot is authoritative for the displayed active private-link mode.
+// Do not persist this poll snapshot back into the session; an action may have
+// completed while the status request was reading Asterisk.
+if ($privateNodeLinkChecked) {
+    $dvswitchActiveMode = '';
+    foreach ($allstarConnectedNodes as $link) {
+        if (!empty($link['is_live']) && (string) ($link['node'] ?? '') === $dvSwitchNode) {
+            $liveMode = (string) ($link['link_mode'] ?? '');
+            if (in_array($liveMode, ['transceive', 'local_monitor'], true)) {
+                $dvswitchActiveMode = $liveMode;
+                break;
+            }
+        }
+    }
+}
+
 if ($privateNodeLinked && $managedDvSwitchMode === '' && empty($m17Helper['active'])) {
     $runtime = external_dvswitch_runtime_status();
     $runtimeMode = normalize_mode((string) ($runtime['mode'] ?? ''));
@@ -1588,6 +1604,13 @@ if ($privateNodeLinked && $managedDvSwitchMode === '' && empty($m17Helper['activ
 $m17ActiveForPrivateLink = !empty($m17Helper['active']);
 if ($m17ActiveForPrivateLink) {
     $dvswitchLinkActive = true;
+    $m17Target = trim((string) ($m17Helper['target'] ?? ''));
+    $managedDvSwitchMode = 'M17';
+    if ($m17Target !== '') {
+        $managedDvSwitchTarget = $m17Target;
+        $lastMode = 'M17';
+        $lastTarget = $m17Target;
+    }
 }
 
 $privateNodeLinkLost = $privateNodeLinkChecked

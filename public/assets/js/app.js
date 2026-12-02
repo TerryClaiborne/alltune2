@@ -410,7 +410,7 @@
         return `Node ${formatNodeForSpeech(normalizedNode)}`;
     }
 
-    function announceNodeConnected(node, newConnection = false) {
+    function announceNodeConnected(node, newConnection = false, audioSignature = '') {
         const normalizedNode = String(node || '').trim();
         const speechLabel = audioSpeechLabelForNodeId(normalizedNode);
         if (speechLabel === '') {
@@ -424,7 +424,7 @@
         state.spokenConnectedNodes.add(normalizedNode);
         speakAudioAlert(
             `${speechLabel} has connected`,
-            `connect:${normalizedNode}`
+            audioSignature !== '' ? audioSignature : `connect:${normalizedNode}`
         );
     }
 
@@ -712,38 +712,58 @@
         return state.cachedDvSwitchNode || '';
     }
 
-    function commitManagedActionAudioOwnership(statusText) {
+    function managedActionDescriptor(statusText) {
         const normalizedStatus = normalizeStatusText(statusText);
-        const upperStatus = normalizedStatus.toUpperCase();
-        const managedConnect = (
-            upperStatus.startsWith('CONNECTED: M17 ') ||
-            upperStatus.startsWith('CONNECTED: YSF TARGET') ||
-            upperStatus.startsWith('CONNECTED: D-STAR TARGET') ||
-            upperStatus.startsWith('CONNECTED: DSTAR TARGET') ||
-            upperStatus.startsWith('CONNECTED: P25 TARGET') ||
-            upperStatus.startsWith('CONNECTED: NXDN TARGET') ||
-            (/^CONNECTED:\s+TG\s+/i.test(normalizedStatus) && (
-                upperStatus.includes('(BM)') ||
-                upperStatus.includes('(TGIF)') ||
-                upperStatus.includes('(IPSC3)')
-            ))
-        );
+        let match = null;
 
-        if (!managedConnect) {
+        match = normalizedStatus.match(/^CONNECTED:\s+TG\s+([0-9]{1,7}#?)\s+\((BM|TGIF|IPSC3)\)$/i);
+        if (match) {
+            return {
+                mode: normalizeMode(match[2]),
+                target: String(match[1] || '').trim(),
+            };
+        }
+
+        // Compatibility with the temporary native-BMTD status wording used
+        // during development. Final PHP emits the canonical form above.
+        match = normalizedStatus.match(/^CONNECTED:\s+BM\s+TG\s+([0-9]{1,7}#?)$/i);
+        if (match) {
+            return { mode: 'BM', target: String(match[1] || '').trim() };
+        }
+
+        const managedPatterns = [
+            ['M17', /^CONNECTED:\s+M17\s+(.+)$/i],
+            ['YSF', /^CONNECTED:\s+YSF\s+TARGET\s+(.+)$/i],
+            ['DSTAR', /^CONNECTED:\s+D-?STAR\s+TARGET\s+(.+)$/i],
+            ['P25', /^CONNECTED:\s+P25\s+TARGET\s+(.+)$/i],
+            ['NXDN', /^CONNECTED:\s+NXDN\s+TARGET\s+(.+)$/i],
+        ];
+
+        for (const [mode, pattern] of managedPatterns) {
+            match = normalizedStatus.match(pattern);
+            if (match) {
+                return {
+                    mode,
+                    target: String(match[1] || '').trim(),
+                };
+            }
+        }
+
+        return { mode: '', target: '' };
+    }
+
+    function commitManagedActionAudioOwnership(statusText) {
+        const descriptor = managedActionDescriptor(statusText);
+        if (!modeForcesDvSwitch(descriptor.mode) || descriptor.target === '') {
             return;
         }
 
-        const mode = normalizeMode(state.activeManagedDvSwitchMode);
-        const target = String(state.activeManagedDvSwitchTarget || '').trim();
-        if (!modeForcesDvSwitch(mode) || target === '') {
-            return;
-        }
-
-        // The successful action response is authoritative for the operation
-        // initiated by this browser. Commit its exact mode/target signature now
-        // so delayed full-status reconciliation can only confirm it, never
-        // manufacture a second Connected announcement for the same operation.
-        const signature = `${mode}:${target}`;
+        // The action response itself is the authoritative event identity.
+        // Never derive this from a possibly stale status poll or private-node
+        // reconnect state.
+        const signature = `${descriptor.mode}:${descriptor.target}`;
+        state.activeManagedDvSwitchMode = descriptor.mode;
+        state.activeManagedDvSwitchTarget = descriptor.target;
         state.managedConnectionSignature = signature;
         state.managedActionAudioSignature = signature;
         state.managedConnectionAudioInitialized = true;
@@ -778,33 +798,19 @@
             return;
         }
 
-        if (
-            upperStatus.startsWith('CONNECTED: M17 ') ||
-            upperStatus.startsWith('CONNECTED: YSF TARGET') ||
-            upperStatus.startsWith('CONNECTED: D-STAR TARGET') ||
-            upperStatus.startsWith('CONNECTED: DSTAR TARGET') ||
-            upperStatus.startsWith('CONNECTED: P25 TARGET') ||
-            upperStatus.startsWith('CONNECTED: NXDN TARGET')
-        ) {
-            const signature = `connect:${dvswitchNode}`;
-            markImmediateAudioEvent(signature);
+        const descriptor = managedActionDescriptor(normalizedStatus);
+        if (modeForcesDvSwitch(descriptor.mode) && descriptor.target !== '') {
+            // Mark only the private-node event for follow-up suppression. The
+            // spoken managed event has its own exact MODE:TARGET identity, so
+            // a private-node unlink/relink can never consume the real network
+            // announcement.
+            markImmediateAudioEvent(`connect:${dvswitchNode}`);
             state.pendingManagedSpeechConfirmation = true;
-            announceNodeConnected(dvswitchNode, true);
-            return;
-        }
-
-        if (
-            /^CONNECTED:\s+TG\s+/i.test(normalizedStatus) &&
-            (
-                upperStatus.includes('(BM)') ||
-                upperStatus.includes('(TGIF)') ||
-                upperStatus.includes('(IPSC3)')
-            )
-        ) {
-            const signature = `connect:${dvswitchNode}`;
-            markImmediateAudioEvent(signature);
-            state.pendingManagedSpeechConfirmation = true;
-            announceNodeConnected(dvswitchNode, true);
+            announceNodeConnected(
+                dvswitchNode,
+                true,
+                `managed-connect:${descriptor.mode}:${descriptor.target}`
+            );
             return;
         }
 
@@ -1242,12 +1248,67 @@
     }
 
     function targetCandidateForFieldSync(payload, system) {
-        const candidates = [
+        const selectedMode = normalizeMode(
+            payload?.selected_mode ||
+            system?.selected_mode ||
+            payload?.last_mode ||
+            system?.last_mode ||
+            currentSelectedMode()
+        );
+
+        const managedMode = normalizeMode(
+            payload?.managed_dvswitch_mode ??
+            system?.managed_dvswitch_mode ??
+            ''
+        );
+
+        const managedTarget = String(
+            payload?.managed_dvswitch_target ??
+            system?.managed_dvswitch_target ??
+            ''
+        ).trim();
+
+        const dmrActiveNetwork = normalizeMode(
+            payload?.dmr_active_network ??
+            system?.dmr_active_network ??
+            ''
+        );
+
+        const dmrActiveTarget = String(
+            payload?.dmr_active_target ??
+            system?.dmr_active_target ??
+            ''
+        ).trim();
+
+        const candidates = [];
+
+        /*
+         * The Control Center must show the live managed target before
+         * historical pending/last targets. Otherwise an old TGIF/IPSC3
+         * target can overwrite the field while BM is correctly active.
+         */
+        if (
+            managedTarget !== '' &&
+            selectedMode !== '' &&
+            selectedMode === managedMode
+        ) {
+            candidates.push(managedTarget);
+        }
+
+        if (
+            dmrActiveTarget !== '' &&
+            selectedMode !== '' &&
+            selectedMode === dmrActiveNetwork
+        ) {
+            candidates.push(dmrActiveTarget);
+        }
+
+        candidates.push(
             payload?.pending_target,
             system?.pending_target,
             payload?.last_target,
-            system?.last_target,
-        ];
+            system?.last_target
+        );
 
         const directNumericOnly = directModeShouldUseNumericTarget(payload, system);
 
@@ -2894,8 +2955,7 @@
 
         if (link?.is_live && /^\d+$/.test(node) && currentMode !== '' && !['iax_channel', 'client', 'iax'].includes(type)) {
             if (node === dvswitchNode) {
-                kind = modeForcesDvSwitch(state.activeManagedDvSwitchMode)
-                    && state.activeManagedDvSwitchTarget !== '' ? 'dvswitch' : '';
+                kind = 'dvswitch';
 
             } else {
                 kind = /^3\d{6}$/.test(node) ? 'echo' : 'asl';
@@ -4196,6 +4256,15 @@
     }
 
     function directNodeModeRequest(node, kind, requestedMode) {
+        if (kind === 'dvswitch') {
+            return {
+                endpoint: state.endpoints.connect,
+                payload: {
+                    action: 'switch_private_mode', action_type: 'switch_private_mode',
+                    selected_node: node, link_mode: requestedMode,
+                },
+            };
+        }
         return {
             endpoint: state.endpoints.direct,
             payload: {
@@ -4224,13 +4293,6 @@
             return;
         }
 
-        const activeManagedMode = normalizeMode(state.activeManagedDvSwitchMode);
-        const activeManagedTarget = String(state.activeManagedDvSwitchTarget || '').trim();
-        if (kind === 'dvswitch' && (!modeForcesDvSwitch(activeManagedMode) || activeManagedTarget === '')) {
-            holdActionStatus('ERROR: ACTIVE DVSWITCH TARGET NOT AVAILABLE');
-            return;
-        }
-
         clearActionStatusHold();
         state.pendingModeSwitches.set(node, {
             kind,
@@ -4239,22 +4301,6 @@
             confirmedAt: 0,
         });
         renderAllstarLinks(state.lastAllstarPayload, { force: true });
-
-        if (kind === 'dvswitch') {
-            const payload = await sendAction('connect', {
-                target: activeManagedTarget,
-                tgNum: activeManagedTarget,
-                mode: activeManagedMode,
-                ui_mode: activeManagedMode,
-                autoload_dvswitch_mode: requestedMode,
-            });
-
-            if (!payload) {
-                state.pendingModeSwitches.delete(node);
-                renderAllstarLinks(state.lastAllstarPayload, { force: true });
-            }
-            return;
-        }
 
         const request = directNodeModeRequest(node, kind, requestedMode);
         setBusy(true);
@@ -4268,6 +4314,9 @@
             clearActionStatusHold();
             setSystemStatus(statusText);
             updateActivityValue('Current Status', statusText);
+            if (kind === 'dvswitch' && els.autoloadModeSelect) {
+                els.autoloadModeSelect.value = normalizeAutoloadMode(payload.autoload_dvswitch_mode);
+            }
             if (kind === 'echo') {
                 markDirectStatusCorrectionHold(4500);
             }

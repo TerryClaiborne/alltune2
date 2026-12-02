@@ -30,22 +30,13 @@ reconnect_delay_seconds = 5
 [network]
 local_bind_port = 0
 
-[tlv]
-rx_port = 31103
-tx_host = 127.0.0.1
-tx_port = 31100
-timeout_ms = 500
-inbound_slot = 2
 
 [private_node]
 enabled = true
-asterisk_bin = /usr/sbin/asterisk
 mynode = YOUR_ALLSTAR_NODE
 private_node = YOUR_PRIVATE_NODE
 autoload_mode = transceive
 
-[mmdvm]
-slots = 4
 
 [server_us]
 label = US IPSC3
@@ -76,3 +67,20 @@ label = New Zealand IPSC3
 host = zl.ipsc3.net
 port = 55555
 security_key = PASSWORD
+
+[native_audio]
+enabled = true
+usrp_host = 127.0.0.1
+usrp_listen_port = 34001
+usrp_send_port = 32001
+rx_gain = 6.0
+tx_gain = 0.5
+limiter = 32700
+agc_enabled = true
+agc_target_rms = 4500
+agc_min_gain = 0.25
+agc_max_gain = 4.0
+agc_attack_ms = 60
+agc_release_ms = 500
+agc_noise_gate_rms = 250
+agc_peak_limit = 22000

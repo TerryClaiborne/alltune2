@@ -200,6 +200,21 @@ apply_server_profile() {
   write_ini_value "ipsc3" "security_key" "$key" "$CFG_FILE"
 }
 
+native_audio_enabled() {
+  local enabled
+  enabled="$(read_ini_value "native_audio" "enabled" "$CFG_FILE")"
+
+  case "${enabled,,}" in
+    1|true|yes|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+restore_legacy_audio_path() {
+  systemctl restart md380-emu >/dev/null 2>&1 || true
+  systemctl restart analog_bridge >/dev/null 2>&1 || true
+}
+
 read_mynode() {
   read_ini_value "private_node" "mynode" "$CFG_FILE"
 }
@@ -404,10 +419,33 @@ start_backend() {
     fail_json "start" "M17D is still present; IPSC3D not started." "$target" "$(find_pid)"
   fi
   sync_from_alltune
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
-  systemctl restart analog_bridge >/dev/null 2>&1 || true
-  tune_analog_bridge_target "$target"
   stop_proc
+
+  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+
+  if native_audio_enabled; then
+    # Native IPSC3D owns USRP directly. Analog_Bridge/md380 must release it.
+    systemctl stop analog_bridge >/dev/null 2>&1 || true
+    systemctl stop md380-emu >/dev/null 2>&1 || true
+
+    # Allow the old UDP owner to release 34001 before IPSC3D starts.
+    for _ in {1..20}; do
+      if ! ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
+        break
+      fi
+      sleep 0.05
+    done
+
+    if ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
+      restore_legacy_audio_path
+      fail_json "start" "USRP port 34001 is still occupied; native IPSC3D not started." "$target" ""
+    fi
+  else
+    # Original IPSC3 audio path.
+    systemctl restart analog_bridge >/dev/null 2>&1 || true
+    tune_analog_bridge_target "$target"
+  fi
+
   (
     cd "$IPSC3D_DIR" || exit 1
     # IPSC3D writes to log_file in ipsc3d.ini. Do not also redirect stdout/stderr
@@ -415,7 +453,12 @@ start_backend() {
     nohup "$BIN_FILE" "$CFG_FILE" >/dev/null 2>&1 &
   )
   local pid
-  pid="$(wait_for_pid)" || fail_json "start" "IPSC3D failed to start. Check /var/www/html/alltune2/logs/ipsc3d.log." "$target"
+  if ! pid="$(wait_for_pid)"; then
+    if native_audio_enabled; then
+      restore_legacy_audio_path
+    fi
+    fail_json "start" "IPSC3D failed to start. Check /var/www/html/alltune2/logs/ipsc3d.log." "$target"
+  fi
 
   write_state true "$target" "$pid"
 
@@ -498,8 +541,8 @@ tune_mode() {
   fi
 
   # Same server: retain the proven fast TG/TS live retune.
-  rxport="$(read_ini_value tlv rx_port "$CFG_FILE")"
-  [[ "$rxport" =~ ^[0-9]+$ ]] || fail_json "tune" "IPSC3D TLV receive port unavailable." "$tg" "$pid"
+  rxport="$(read_tlv_rx_port)"
+  [[ "$rxport" =~ ^[0-9]+$ ]] || fail_json "tune" "IPSC3D control receive port unavailable." "$tg" "$pid"
 
   send_tlv_tune "$tg" "$slot" "$rxport"
   write_state true "$tg" "$pid"
@@ -538,6 +581,12 @@ stop_mode() {
   # Do not restart mmdvm_bridge after IPSC3D disconnect.
   # Other DVSwitch modes start mmdvm_bridge when they need it.
   systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+
+  # Native IPSC3D temporarily owns the USRP audio path. Restore the
+  # normal Analog_Bridge/md380 path when IPSC3D releases ownership.
+  if native_audio_enabled; then
+    restore_legacy_audio_path
+  fi
 
   # Do not pass the old PID to status_json after stop. The process was
   # already stopped, so passing the stale PID made ipsc3d_running report true.

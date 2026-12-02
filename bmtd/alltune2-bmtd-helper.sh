@@ -273,11 +273,6 @@ make_live_config() {
   cat >> "$TMP_CFG" <<EOF
 
 ; Runtime values managed by AllTune2.
-[tlv]
-rx_port=31103
-tx_host=127.0.0.1
-tx_port=31100
-
 [behavior]
 startup_tg=${target}
 
@@ -286,8 +281,54 @@ enable_bm_network=true
 EOF
 }
 
+native_audio_enabled() {
+  local value
+  value="$(read_ini_value "native_audio" "enabled" "$CFG_FILE")"
+  value="${value,,}"
+
+  case "$value" in
+    1|yes|true|on) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+wait_for_native_usrp_port() {
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if ! ss -H -lunp 2>/dev/null | awk '$4 ~ /:34001$/ {found=1} END {exit found ? 0 : 1}'; then
+      return 0
+    fi
+    sleep 0.10
+  done
+
+  return 1
+}
+
+restore_normal_audio_path() {
+  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+
+  if systemctl list-unit-files md380-emu.service >/dev/null 2>&1; then
+    systemctl start md380-emu >/dev/null 2>&1 || true
+  fi
+
+  systemctl start analog_bridge >/dev/null 2>&1 || true
+}
+
 prepare_audio_path() {
   local target="$1"
+
+  if native_audio_enabled; then
+    systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+    systemctl stop analog_bridge >/dev/null 2>&1 || true
+    systemctl stop md380-emu >/dev/null 2>&1 || true
+
+    if ! wait_for_native_usrp_port; then
+      restore_normal_audio_path
+      fail_json "start" "Native BMTD could not acquire USRP port 34001." "$target"
+    fi
+
+    refresh_private_node
+    return 0
+  fi
 
   systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
 
@@ -380,7 +421,12 @@ start_backend() {
   )
 
   local pid
-  pid="$(wait_for_pid)" || fail_json "start" "BMTD failed to start. Check $LOG_FILE." "$target"
+  if ! pid="$(wait_for_pid)"; then
+    if native_audio_enabled; then
+      restore_normal_audio_path
+    fi
+    fail_json "start" "BMTD failed to start. Check $LOG_FILE." "$target"
+  fi
 
   write_state true "$target" "$pid"
   ok_json "start" "BMTD started." true "$target" "$pid"
@@ -440,12 +486,22 @@ reset_analog_bridge_tg0() {
 }
 
 stop_mode() {
-  local main_node private_node
+  local main_node private_node was_native=false
+
+  if native_audio_enabled; then
+    was_native=true
+  fi
 
   stop_proc
-  reset_analog_bridge_tg0
-  disconnect_private_node
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+
+  if [[ "$was_native" == "true" ]]; then
+    disconnect_private_node
+    restore_normal_audio_path
+  else
+    reset_analog_bridge_tg0
+    disconnect_private_node
+    systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+  fi
 
   main_node="$(read_mynode)"
   private_node="$(read_private_node)"

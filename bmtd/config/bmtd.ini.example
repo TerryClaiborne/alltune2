@@ -13,11 +13,6 @@ dmr_id=YOUR_DMR_ID
 hotspot_radio_id=YOUR_BM_HOTSPOT_ID
 callsign=YOUR_CALLSIGN
 
-[tlv]
-rx_port=31103
-tx_host=127.0.0.1
-tx_port=31100
-timeout_ms=1000
 
 [behavior]
 startup_tg=0
@@ -28,7 +23,23 @@ max_missed=3
 
 [private_node]
 enabled=true
-asterisk_bin=/usr/sbin/asterisk
 mynode="YOUR_ALLSTAR_NODE"
 private_node="YOUR_DVSWITCH_NODE"
 autoload_mode=transceive
+
+[native_audio]
+enabled = true
+usrp_host = 127.0.0.1
+usrp_listen_port = 34001
+usrp_send_port = 32001
+rx_gain = 3.0
+tx_gain = 0.5
+limiter = 32700
+agc_enabled = true
+agc_target_rms = 4500
+agc_min_gain = 0.25
+agc_max_gain = 4.0
+agc_attack_ms = 60
+agc_release_ms = 500
+agc_noise_gate_rms = 250
+agc_peak_limit = 22000

@@ -1990,5 +1990,185 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
         }());
     </script>
 
+<script>
+(function () {
+    'use strict';
+
+    /*
+     * Preserve the user's working position on the dedicated Favorites page.
+     *
+     * The edit form intentionally remains at the top while editing.
+     * The saved list position is restored only after returning to the normal
+     * Favorites list following Save, Remove, Cancel, or another list reload.
+     */
+    const storageKey = 'alltune2_favorites_return_state_v1';
+    const params = new URLSearchParams(window.location.search);
+    const editing = params.has('edit');
+
+    const search = document.getElementById('favorites-page-search');
+    const tableWrap = document.querySelector('.favorites-manage-table-wrap');
+
+    function currentState() {
+        return {
+            search: search ? String(search.value || '') : '',
+            pageY: Math.max(0, Math.round(window.scrollY || 0)),
+            tableY: tableWrap ? Math.max(0, Math.round(tableWrap.scrollTop || 0)) : 0
+        };
+    }
+
+    function saveState() {
+        if (editing) {
+            return;
+        }
+
+        try {
+            window.sessionStorage.setItem(
+                storageKey,
+                JSON.stringify(currentState())
+            );
+        } catch (error) {
+            /* State preservation is optional; Favorites must remain usable. */
+        }
+    }
+
+    function readState() {
+        try {
+            const raw = window.sessionStorage.getItem(storageKey);
+
+            if (!raw) {
+                return null;
+            }
+
+            const parsed = JSON.parse(raw);
+
+            if (!parsed || typeof parsed !== 'object') {
+                return null;
+            }
+
+            return {
+                search: typeof parsed.search === 'string' ? parsed.search : '',
+                pageY: Number.isFinite(Number(parsed.pageY))
+                    ? Math.max(0, Number(parsed.pageY))
+                    : 0,
+                tableY: Number.isFinite(Number(parsed.tableY))
+                    ? Math.max(0, Number(parsed.tableY))
+                    : 0
+            };
+        } catch (error) {
+            return null;
+        }
+    }
+
+    function clearState() {
+        try {
+            window.sessionStorage.removeItem(storageKey);
+        } catch (error) {
+            /* Nothing to do. */
+        }
+    }
+
+    /*
+     * While the edit form is open, leave the page at the edit form.
+     * The list state saved before Edit remains untouched until Save/Cancel
+     * returns to the list.
+     */
+    if (!editing) {
+        const state = readState();
+
+        if (state) {
+            if (search) {
+                search.value = state.search;
+                search.dispatchEvent(
+                    new Event('input', { bubbles: true })
+                );
+            }
+
+            /*
+             * Filtering changes row visibility/layout. Restore scrolling only
+             * after the browser has applied those layout changes.
+             */
+            window.requestAnimationFrame(function () {
+                window.requestAnimationFrame(function () {
+                    if (tableWrap) {
+                        tableWrap.scrollTop = state.tableY;
+                    }
+
+                    window.scrollTo({
+                        top: state.pageY,
+                        left: 0,
+                        behavior: 'auto'
+                    });
+
+                    clearState();
+                });
+            });
+        }
+    }
+
+    /*
+     * Record the current list state before entering Edit.
+     */
+    document.addEventListener('click', function (event) {
+        if (editing) {
+            return;
+        }
+
+        const editLink = event.target.closest('.edit-link[href]');
+        const editableRow = event.target.closest(
+            '.favorite-manage-row[data-edit-url]'
+        );
+        const sortLink = event.target.closest('.favorites-sort-link');
+
+        if (editLink || editableRow || sortLink) {
+            saveState();
+        }
+    }, true);
+
+    /*
+     * Remove is submitted directly from the list.
+     */
+    document.addEventListener('submit', function (event) {
+        if (editing) {
+            return;
+        }
+
+        const form = event.target;
+
+        if (!(form instanceof HTMLFormElement)) {
+            return;
+        }
+
+        const action = form.querySelector(
+            'input[name="action"]'
+        );
+
+        const actionValue = action
+            ? String(action.value || '')
+            : '';
+
+        if (
+            actionValue === 'remove_one' ||
+            actionValue === 'remove_selected'
+        ) {
+            saveState();
+        }
+    }, true);
+
+    /*
+     * Keep the latest search and scroll positions available while browsing.
+     * These listeners do not write anything while the edit form is open.
+     */
+    if (search) {
+        search.addEventListener('input', saveState);
+    }
+
+    if (tableWrap) {
+        tableWrap.addEventListener('scroll', saveState, { passive: true });
+    }
+
+    window.addEventListener('scroll', saveState, { passive: true });
+}());
+</script>
+
 </body>
 </html>

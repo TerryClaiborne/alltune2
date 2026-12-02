@@ -12,7 +12,7 @@ CONFIG="$ROOT/config/m17d.ini"
 case "$(uname -m)" in
  aarch64|arm64)
   BIN="$ROOT/bin/m17d-arm64"
-  EXPECTED_SHA256=c451ca20ac21a68c94a39eedca001b4085a0702e3af154d260a91d62710a9289
+  EXPECTED_SHA256=c2dea9efefcf87f91461878b04ef2b35dfab4aedfbe6b1cbfc57d12c49cb5a9d
   ;;
  x86_64|amd64)
   BIN="$ROOT/bin/m17amd64"
@@ -59,10 +59,12 @@ CALLSIGN="$(ini_value identity callsign 2>/dev/null || true)"
 NODE="$(ini_value private_node mynode 2>/dev/null || true)"
 PRIVATE="$(ini_value private_node private_node 2>/dev/null || true)"
 AST="$(ini_value private_node asterisk_bin 2>/dev/null || true)"
+AST="${AST:-/usr/sbin/asterisk}"
 SERVICE="$(ini_value private_node analog_bridge_service 2>/dev/null || true)"
-USRP_HOST="$(ini_value usrp host 2>/dev/null || true)"
-USRP_LISTEN_PORT="$(ini_value usrp listen_port 2>/dev/null || true)"
-USRP_SEND_PORT="$(ini_value usrp send_port 2>/dev/null || true)"
+SERVICE="${SERVICE:-analog_bridge}"
+USRP_HOST="$(ini_value native_audio usrp_host 2>/dev/null || ini_value usrp host 2>/dev/null || true)"
+USRP_LISTEN_PORT="$(ini_value native_audio usrp_listen_port 2>/dev/null || ini_value usrp listen_port 2>/dev/null || true)"
+USRP_SEND_PORT="$(ini_value native_audio usrp_send_port 2>/dev/null || ini_value usrp send_port 2>/dev/null || true)"
 
 CALLSIGN="${CALLSIGN^^}"
 
@@ -76,7 +78,7 @@ CALLSIGN="${CALLSIGN^^}"
   fail "M17 private_node missing or invalid in $CONFIG"
 
 [[ -x "$AST" ]] ||
-  fail "M17 asterisk_bin missing or invalid in $CONFIG"
+  fail "M17 Asterisk binary missing or invalid: $AST"
 
 [[ -n "$SERVICE" ]] ||
   fail "M17 analog_bridge_service missing in $CONFIG"
