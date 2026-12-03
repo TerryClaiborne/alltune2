@@ -1396,7 +1396,8 @@ $tgifDefaults = [
 $tgifd = array_replace($tgifDefaults, StatusHelperCache::data('tgif') ?? []);
 
 $m17FallbackActive = $managedDvSwitchMode === 'M17' || $lastMode === 'M17';
-$m17Helper = StatusHelperCache::data('m17') ?? [
+$m17Snapshot = StatusHelperCache::data('m17');
+$m17Helper = $m17Snapshot ?? [
     'ok' => $m17FallbackActive,
     'active' => $m17FallbackActive,
     'running' => $m17FallbackActive,
@@ -1773,14 +1774,17 @@ $activity[] = [
     'value' => $lastStatus,
 ];
 
+// Session fallback is a hint for existing link bookkeeping, not proof of health.
+$m17DisplayState = $m17Snapshot === null
+    ? 'Checking status'
+    : (!empty($m17Helper['active'])
+        ? 'Connected: ' . (string) ($m17Helper['target'] ?? '')
+        : (!empty($m17Helper['running']) ? 'Starting/Stopping' : (empty($m17Helper['ok']) ? 'Status unavailable' : 'Idle')));
 $networkStatus = [
     'm17' => [
-        'state' => !empty($m17Helper['active'])
-            ? 'Connected: ' . (string) ($m17Helper['target'] ?? 'M17-M17 C')
-            : (!empty($m17Helper['running']) ? 'Starting/Stopping' : (empty($m17Helper['ok']) ? 'Status unavailable' : 'Idle')),
-        'label' => !empty($m17Helper['active'])
-            ? 'Connected: ' . (string) ($m17Helper['target'] ?? 'M17-M17 C')
-            : (!empty($m17Helper['running']) ? 'Starting/Stopping' : (empty($m17Helper['ok']) ? 'Status unavailable' : 'Idle')),
+        'state' => $m17DisplayState,
+        'label' => $m17DisplayState,
+        'status_verified' => $m17Snapshot !== null,
         'status' => trim((string) ($m17Helper['message'] ?? '')),
         'active' => !empty($m17Helper['active']),
         'running' => !empty($m17Helper['running']),

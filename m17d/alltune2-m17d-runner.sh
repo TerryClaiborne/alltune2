@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # AllTune2 M17D backend through configured public/private nodes.
 # WARNING: Temporarily interrupts the normal Analog_Bridge digital path.
-# This is the AllTune2 development service launcher; never run it manually.
+# This is the AllTune2 M17D service launcher; never run it manually.
 # Temporarily hands the configured Analog_Bridge USRP receive port to M17D.
 # Restores service and removes the temporary link on every ordinary exit.
 set -euo pipefail
@@ -12,11 +12,11 @@ CONFIG="$ROOT/config/m17d.ini"
 case "$(uname -m)" in
  aarch64|arm64)
   BIN="$ROOT/bin/m17d-arm64"
-  EXPECTED_SHA256=c2dea9efefcf87f91461878b04ef2b35dfab4aedfbe6b1cbfc57d12c49cb5a9d
+  EXPECTED_SHA256=7dbc2b860387b1b69762b71a53eec1f9eeb158e1f183195d1b3b8208c77fc6bb
   ;;
  x86_64|amd64)
   BIN="$ROOT/bin/m17amd64"
-  EXPECTED_SHA256=1122b3ae6ffabfc53e22c1bd74614b1d875a2c522dc593694a0a22670a4268a7
+  EXPECTED_SHA256=75d71d123ff543090862dc5eacca3d215fb8df693e976c77d8fe4afc61d9144f
   ;;
  *)
   echo "STOP: unsupported M17D architecture: $(uname -m)" >&2
@@ -122,7 +122,7 @@ cleanup(){
   done
   echo 'Analog_Bridge state:';systemctl is-active "$SERVICE" || true
   echo 'USRP port ownership:';port_owner
-  if [[ "$(port_owner)" != *Analog_Bridge* ]]; then echo "CRITICAL: Analog_Bridge has not reclaimed UDP 34001" >&2;status=1;fi
+  if [[ "$(port_owner)" != *Analog_Bridge* ]]; then echo "CRITICAL: Analog_Bridge has not reclaimed UDP $USRP_LISTEN_PORT" >&2;status=1;fi
  fi
  exit "$status"
 }
@@ -160,12 +160,13 @@ fi
 [[ -z "$(pgrep -x tgifd || true)" ]] || fail 'TGIFD active'
 [[ -z "$(pgrep -x ipsc3d-arm64 || true)" && -z "$(pgrep -x ipsc3d-amd64 || true)" ]] || fail 'IPSC3D active'
 systemctl is-active --quiet "$SERVICE" || fail 'Analog_Bridge not active before handoff'
-[[ "$(port_owner)" == *Analog_Bridge* ]] || fail 'Analog_Bridge does not own 34001'
+[[ "$(port_owner)" == *Analog_Bridge* ]] || fail "Analog_Bridge does not own UDP $USRP_LISTEN_PORT"
 ss -uanpH | grep -E ":${USRP_SEND_PORT}[[:space:]].*asterisk" >/dev/null || fail "Asterisk does not own USRP receive port $USRP_SEND_PORT"
 if link_present; then fail "Private node $PRIVATE already linked"; fi
 trap cleanup EXIT
 trap 'exit 130' INT
-trap 'exit 143' TERM
+# A requested systemd stop is normal; cleanup still reports recovery failures.
+trap 'exit 0' TERM
 echo "=== RELEASE ANALOG_BRIDGE USRP $USRP_LISTEN_PORT ==="
 handoff=1
 systemctl stop "$SERVICE"

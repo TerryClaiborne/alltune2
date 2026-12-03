@@ -38,10 +38,11 @@ try {
         exit(0);
     }
 
-    $output = shell_exec($commands[$key] . ' 2>&1');
+    $revision = StatusHelperCache::revision($key);
+    $output = shell_exec('/usr/bin/timeout --kill-after=2s 12s ' . $commands[$key] . ' 2>&1');
     $decoded = is_string($output) ? json_decode(trim($output), true) : null;
     if (is_array($decoded)) {
-        StatusHelperCache::put($key, $decoded);
+        StatusHelperCache::put($key, $decoded, $revision);
     }
 } finally {
     @flock($lockHandle, LOCK_UN);

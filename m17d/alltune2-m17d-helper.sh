@@ -258,7 +258,7 @@ case "${1:-}" in
    elif running; then
      json true status 'M17D running but not ready.' false "" true false false
    else
-     write_state false "$target" "" "" ""
+     # Status must never mutate lifecycle state.
      if analog_recovered; then
        json true status 'M17D inactive; audio path recovered.' false "" false false true
      else
@@ -372,12 +372,9 @@ case "${1:-}" in
    for _ in {1..60}; do
      if active && port_m17 && linked && ready; then
        # Real reflector ACK, USRP ownership and private link are verified above.
-       if active && port_m17 && linked && ready; then
-         write_state true "$target" "$host" "$port" "$module"
-         json true "$1" 'M17 reflector acknowledged; audio path verified.' true "$target" true true false
-         exit 0
-       fi
-       break
+       write_state true "$target" "$host" "$port" "$module"
+       json true "$1" 'M17 reflector acknowledged; audio path verified.' true "$target" true true false
+       exit 0
      fi
      active || break
      /usr/bin/sleep 0.2

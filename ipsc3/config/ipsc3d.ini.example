@@ -27,6 +27,7 @@ soft_refresh_trigger_missed = 2
 max_missed = 5
 reconnect_delay_seconds = 5
 
+rx_idle_end_ms = 1800
 [network]
 local_bind_port = 0
 
@@ -84,3 +85,5 @@ agc_attack_ms = 60
 agc_release_ms = 500
 agc_noise_gate_rms = 250
 agc_peak_limit = 22000
+rx_playout_delay_ms = 120
+rx_end_hold_ms = 180

@@ -61,7 +61,7 @@ final class StatusHelperCache
         return $cachedAt > 0 ? max(0, time() - $cachedAt) : null;
     }
 
-    public static function put(string $key, array $data): bool
+    public static function put(string $key, array $data, ?string $expectedRevision = null): bool
     {
         self::assertKey($key);
         $dir = self::directory();
@@ -69,27 +69,48 @@ final class StatusHelperCache
             return false;
         }
 
-        $payload = json_encode([
-            'cached_at' => time(),
-            'key' => $key,
-            'data' => $data,
-        ], JSON_UNESCAPED_SLASHES);
-        if ($payload === false) {
+        $lock = @fopen(self::path($key) . '.lock', 'c');
+        if ($lock === false) {
             return false;
         }
+        try {
+            if (!flock($lock, LOCK_EX)) {
+                return false;
+            }
+            // A connect/stop result written while the worker was sampling wins.
+            if ($expectedRevision !== null && self::revision($key) !== $expectedRevision) {
+                return false;
+            }
+            $payload = json_encode([
+                'cached_at' => time(),
+                'revision' => bin2hex(random_bytes(16)),
+                'key' => $key,
+                'data' => $data,
+            ], JSON_UNESCAPED_SLASHES);
+            if ($payload === false) {
+                return false;
+            }
+            $path = self::path($key);
+            $tmp = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(3));
+            if (@file_put_contents($tmp, $payload . "\n", LOCK_EX) === false) {
+                @unlink($tmp);
+                return false;
+            }
+            @chmod($tmp, 0664);
+            if (!@rename($tmp, $path)) {
+                @unlink($tmp);
+                return false;
+            }
+            return true;
+        } finally {
+            fclose($lock);
+        }
+    }
 
-        $path = self::path($key);
-        $tmp = $path . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(3));
-        if (@file_put_contents($tmp, $payload . "\n", LOCK_EX) === false) {
-            @unlink($tmp);
-            return false;
-        }
-        @chmod($tmp, 0664);
-        if (!@rename($tmp, $path)) {
-            @unlink($tmp);
-            return false;
-        }
-        return true;
+    public static function revision(string $key): string
+    {
+        $raw = @file_get_contents(self::path($key));
+        return is_string($raw) ? hash('sha256', $raw) : '';
     }
 
     public static function maybeScheduleRefresh(string $preferredKey = ''): void
@@ -121,21 +142,31 @@ final class StatusHelperCache
         }
 
         $launchStamp = $dir . '/refresh.launch';
-        $lastLaunch = is_file($launchStamp) ? (int) @filemtime($launchStamp) : 0;
-        if ($lastLaunch > 0 && time() - $lastLaunch < 2) {
+        $launchLock = @fopen($launchStamp, 'c');
+        if ($launchLock === false) {
             return;
         }
-        @touch($launchStamp);
-
-        $worker = dirname(__DIR__, 2) . '/bin/alltune2-status-cache-refresh.php';
-        if (!is_file($worker)) {
-            return;
+        try {
+            if (!flock($launchLock, LOCK_EX | LOCK_NB)) {
+                return;
+            }
+            clearstatcache(true, $launchStamp);
+            $lastLaunch = (int) @filemtime($launchStamp);
+            // A new, empty file has a current mtime; defer at most two seconds.
+            if ($lastLaunch > 0 && time() - $lastLaunch < 2) {
+                return;
+            }
+            $worker = dirname(__DIR__, 2) . '/bin/alltune2-status-cache-refresh.php';
+            if (!is_file($worker) || !@touch($launchStamp)) {
+                return;
+            }
+            $command = '/usr/bin/nohup /usr/bin/nice -n 10 /usr/bin/php '
+                . escapeshellarg($worker) . ' ' . escapeshellarg($candidate)
+                . ' >/dev/null 2>&1 &';
+            @exec($command);
+        } finally {
+            fclose($launchLock);
         }
-
-        $command = '/usr/bin/nohup /usr/bin/nice -n 10 /usr/bin/php '
-            . escapeshellarg($worker) . ' ' . escapeshellarg($candidate)
-            . ' >/dev/null 2>&1 &';
-        @exec($command);
     }
 
     private static function assertKey(string $key): void

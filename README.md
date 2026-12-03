@@ -330,6 +330,8 @@ The installer creates this file from the supplied example when it is missing and
 | `[ipsc3]` | `security_key` | IPSC3 network security key |
 | `[ipsc3]` | `startup_tg` | Initial talkgroup, e.g. `777` |
 | `[ipsc3]` | `default_slot` | Default slot used by IPSC3D |
+| `[behavior]` | `keepalive_seconds` | IPSC3 network keepalive interval; supplied default is `5` seconds |
+| `[behavior]` | `rx_idle_end_ms` | Failsafe RX timeout when a stream disappears without a normal end; supplied default is `1800` ms |
 | `[private_node]` | `mynode` / `private_node` | Must match `config.ini` |
 | `[private_node]` | `autoload_mode` | Normally `transceive` |
 | `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
@@ -338,6 +340,8 @@ The installer creates this file from the supplied example when it is missing and
 | `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
 | `[native_audio]` | `tx_gain` | Transmit level baseline; adjust for your system |
 | `[native_audio]` | `limiter` | Peak limiter; supplied default is `32700` |
+| `[native_audio]` | `rx_playout_delay_ms` | Initial receive playout buffer used to smooth network burst timing; supplied default is `120` ms |
+| `[native_audio]` | `rx_end_hold_ms` | Brief keyed hold after receive end while queued audio drains; supplied default is `180` ms |
 | `[native_audio]` | `agc_enabled` | Automatic receive-level balancing; supplied default is `true` |
 | `[native_audio]` | `agc_target_rms` | AGC target level; supplied default is `4500` |
 | `[native_audio]` | `agc_min_gain` / `agc_max_gain` | AGC gain range; supplied defaults are `0.25` / `4.0` |
@@ -362,6 +366,10 @@ default_slot=1
 options=
 server=us
 
+[behavior]
+keepalive_seconds=5
+rx_idle_end_ms=1800
+
 [private_node]
 enabled=true
 mynode=YOUR_ALLSTAR_NODE
@@ -376,6 +384,8 @@ usrp_send_port=32001
 rx_gain=6.0
 tx_gain=0.5
 limiter=32700
+rx_playout_delay_ms=120
+rx_end_hold_ms=180
 agc_enabled=true
 agc_target_rms=4500
 agc_min_gain=0.25
@@ -387,6 +397,8 @@ agc_peak_limit=22000
 ```
 
 Keep `dmr_id` and `hotspot_radio_id` as separate values. The supplied IPSC3 audio/AGC values are the current baseline and may be adjusted for your own system if needed.
+
+IPSC3D paces decoded receive audio at its normal 20 ms audio-frame cadence instead of sending each three-frame DMR burst to USRP all at once. `rx_playout_delay_ms` provides a small receive buffer to smooth uneven network arrival, while `rx_end_hold_ms` keeps the local receive path keyed briefly as queued audio drains before a single unkey. Increasing these values can tolerate more network jitter but also increases receive or unkey latency. `rx_idle_end_ms` is the longer failsafe used when an incoming stream disappears without a normal terminator. The 20 ms playback cadence itself is fixed and is not a configuration setting.
 
 ### Backends and architectures
 
