@@ -48,13 +48,12 @@
         // Persistent speech ownership across action responses and status polls.
         // A late status sample is confirmation, not a second connection event.
         spokenConnectedNodes: new Set(),
-        pendingManagedSpeechConfirmation: false,
-        managedActionAudioSignature: '',
+        audioActionEpoch: 0,
         activeModePointerNode: '',
         activeModePointerTimer: null,
         manualAutoloadPreference: null,
         privateNodeLossCleanupInFlight: false,
-        privateNodeLossCleanupDone: false,
+        privateNodeLossCleanupGeneration: null,
         endpoints: {
             status: '/alltune2/api/status.php',
             connect: '/alltune2/api/connect.php',
@@ -358,7 +357,7 @@
         return false;
     }
 
-    function speakAudioAlert(text, signature = '') {
+    function speakAudioAlert(text, signature = '', managedEvent = false) {
         if (!state.audioAlertsEnabled || state.muteAudioAnnouncements) {
             return;
         }
@@ -367,16 +366,12 @@
             return;
         }
 
-        if (signature !== '' && shouldSuppressRecentAudio(signature)) {
+        if (!managedEvent && signature !== '' && shouldSuppressRecentAudio(signature)) {
             return;
         }
 
-        try {
-            window.speechSynthesis.cancel();
-        } catch (error) {
-            // Ignore browser speech errors.
-        }
-
+        // Queue distinct announcements. Only explicit mute/Disconnect All
+        // cancels speech; a later link event must not interrupt a success alert.
         const utterance = new SpeechSynthesisUtterance(text);
         utterance.rate = 1.25;
         utterance.pitch = 1.0;
@@ -410,7 +405,7 @@
         return `Node ${formatNodeForSpeech(normalizedNode)}`;
     }
 
-    function announceNodeConnected(node, newConnection = false, audioSignature = '') {
+    function announceNodeConnected(node, newConnection = false, managedEvent = false) {
         const normalizedNode = String(node || '').trim();
         const speechLabel = audioSpeechLabelForNodeId(normalizedNode);
         if (speechLabel === '') {
@@ -424,7 +419,8 @@
         state.spokenConnectedNodes.add(normalizedNode);
         speakAudioAlert(
             `${speechLabel} has connected`,
-            audioSignature !== '' ? audioSignature : `connect:${normalizedNode}`
+            `connect:${normalizedNode}`,
+            managedEvent
         );
     }
 
@@ -441,7 +437,8 @@
 
         state.spokenConnectedNodes.delete(normalizedNode);
         if (normalizedNode === configuredDvSwitchNodeFromDom()) {
-            state.managedActionAudioSignature = '';
+            state.managedConnectionSignature = '';
+            state.managedConnectionMissingSince = 0;
         }
         speakAudioAlert(
             `${speechLabel} has disconnected`,
@@ -752,28 +749,13 @@
         return { mode: '', target: '' };
     }
 
-    function commitManagedActionAudioOwnership(statusText) {
-        const descriptor = managedActionDescriptor(statusText);
-        if (!modeForcesDvSwitch(descriptor.mode) || descriptor.target === '') {
-            return;
-        }
-
-        // The action response itself is the authoritative event identity.
-        // Never derive this from a possibly stale status poll or private-node
-        // reconnect state.
-        const signature = `${descriptor.mode}:${descriptor.target}`;
-        state.activeManagedDvSwitchMode = descriptor.mode;
-        state.activeManagedDvSwitchTarget = descriptor.target;
-        state.managedConnectionSignature = signature;
-        state.managedActionAudioSignature = signature;
-        state.managedConnectionAudioInitialized = true;
-        state.managedConnectionMissingSince = 0;
-        state.pendingManagedSpeechConfirmation = false;
-    }
-
-    function announceImmediateActionAudio(statusText) {
+    function announceImmediateActionAudio(statusText, action) {
         const normalizedStatus = normalizeStatusText(statusText);
         const upperStatus = normalizedStatus.toUpperCase();
+        if ((upperStatus.startsWith('CONNECTED:') && action !== 'connect') ||
+            (upperStatus.startsWith('DISCONNECTED:') && action === 'connect')) {
+            return;
+        }
         const directNode = parseNodeFromStatus(normalizedStatus);
 
         if (directNode !== '') {
@@ -800,17 +782,17 @@
 
         const descriptor = managedActionDescriptor(normalizedStatus);
         if (modeForcesDvSwitch(descriptor.mode) && descriptor.target !== '') {
-            // Mark only the private-node event for follow-up suppression. The
-            // spoken managed event has its own exact MODE:TARGET identity, so
-            // a private-node unlink/relink can never consume the real network
-            // announcement.
+            // Each successful user action owns one event, even if the same
+            // target was selected moments earlier. Live status only confirms it.
+            state.activeManagedDvSwitchMode = descriptor.mode;
+            state.activeManagedDvSwitchTarget = descriptor.target;
+            state.managedConnectionSignature = `${descriptor.mode}:${descriptor.target}`;
+            state.managedConnectionAudioInitialized = true;
+            state.managedConnectionMissingSince = 0;
+            clearPendingPrivateDisconnectAlert();
+            state.privateLinkReconnectPending = false;
             markImmediateAudioEvent(`connect:${dvswitchNode}`);
-            state.pendingManagedSpeechConfirmation = true;
-            announceNodeConnected(
-                dvswitchNode,
-                true,
-                `managed-connect:${descriptor.mode}:${descriptor.target}`
-            );
+            announceNodeConnected(dvswitchNode, true, true);
             return;
         }
 
@@ -864,7 +846,37 @@
             IPSC3: networks?.ipsc3,
         };
         const network = networkByMode[mode] || null;
-        const privateLinked = system?.private_node_linked !== false;
+        // Asterisk unavailability and an absent private link inside the
+        // server's existing transition grace are not confirmed disconnects.
+        // Retain the action-owned speech identity until status can establish
+        // actual absence; otherwise the returning link speaks a second time.
+        const linkChecked = payload?.private_node_link_checked ?? system?.private_node_link_checked;
+        const linkLinked = payload?.private_node_linked ?? system?.private_node_linked;
+        const linkLost = payload?.private_node_link_lost ?? system?.private_node_link_lost;
+        if (linkChecked === false || (
+            linkLinked === false && linkLost === false && modeForcesDvSwitch(mode)
+        )) {
+            return null;
+        }
+        // An older display hint is not a new connection event. Keep the
+        // accepted speech identity while the native observation is uncertain.
+        const observation = network?.observation;
+        if (observation && observation.verified !== true) {
+            return null;
+        }
+        if (observation && observation.observed_active !== true) {
+            // A successful managed action can precede the next backend-cache
+            // refresh by an entire refresh interval. A linked managed target
+            // plus an inactive cached observation is contradictory evidence,
+            // not a confirmed disconnect. Never retire speech ownership on
+            // that evidence alone. Do not announce until active is observed.
+            if (linkLinked === true && linkLost !== true &&
+                modeForcesDvSwitch(mode) && target !== '') {
+                return null;
+            }
+            return { signature: '', mode: '', target: '' };
+        }
+        const privateLinked = linkLinked !== false;
         const active = modeForcesDvSwitch(mode)
             && target !== ''
             && privateLinked
@@ -884,6 +896,15 @@
     function syncManagedConnectionAudio(payload, system, networks) {
         const snapshot = managedConnectionSnapshot(payload, system, networks);
         const now = Date.now();
+        if (state.busy || state.muteAudioAnnouncements || now < state.audioSettleUntil) {
+            return;
+        }
+        if (snapshot === null) {
+            // Require continuous confirmed absence, not elapsed wall time
+            // across a failed or inconclusive status observation.
+            state.managedConnectionMissingSince = 0;
+            return;
+        }
 
         if (!state.managedConnectionAudioInitialized) {
             state.managedConnectionSignature = snapshot.signature;
@@ -899,7 +920,6 @@
 
             if (now - state.managedConnectionMissingSince >= 3500) {
                 state.managedConnectionSignature = '';
-                state.pendingManagedSpeechConfirmation = false;
             }
             return;
         }
@@ -910,14 +930,9 @@
         if (snapshot.signature !== state.managedConnectionSignature) {
             state.managedConnectionSignature = snapshot.signature;
             const dvswitchNode = configuredDvSwitchNodeFromDom();
-            const actionAlreadyAnnounced =
-                snapshot.signature === state.managedActionAudioSignature ||
-                state.pendingManagedSpeechConfirmation;
-            state.pendingManagedSpeechConfirmation = false;
-
-            if (dvswitchNode !== '' && !actionAlreadyAnnounced) {
-                // An externally observed managed target change is a genuine new event.
-                announceNodeConnected(dvswitchNode, true);
+            if (dvswitchNode !== '') {
+                // A different stable target is a new observation, not confirmation.
+                announceNodeConnected(dvswitchNode, true, true);
             }
         }
     }
@@ -932,8 +947,8 @@
         state.privateLinkReconnectPending = true;
         state.pendingPrivateDisconnectTimer = window.setTimeout(() => {
             state.pendingPrivateDisconnectTimer = null;
-            const liveNodes = connectedNodeListFromPayload(state.lastAllstarPayload);
-            if (liveNodes.includes(normalizedNode)) {
+            if (state.busy || Date.now() < state.audioSettleUntil ||
+                state.previousConnectedNodes.includes(normalizedNode)) {
                 return;
             }
 
@@ -1170,7 +1185,12 @@
             return uiMode === 'ASL' || uiMode === 'ECHO';
         }
 
-        if (action === 'disconnect_selected' || action === 'disconnect_live_client' || action === 'disconnect_iax_channel') {
+        if (action === 'disconnect_selected') {
+            const privateNode = configuredDvSwitchNodeFromDom();
+            return privateNode === '' || String(payload.selected_node || '').trim() !== privateNode;
+        }
+
+        if (action === 'disconnect_live_client' || action === 'disconnect_iax_channel') {
             return true;
         }
 
@@ -1356,7 +1376,7 @@
         }
     }
 
-    function applyImmediateAllstarSnapshot(allstarPayload) {
+    function applyImmediateAllstarSnapshot(allstarPayload, allowAudioSync = true) {
         const allstar = allstarPayload || null;
         state.lastAllstarPayload = allstar;
 
@@ -1377,7 +1397,9 @@
 
         applyKeyedStateToCard(els.statusAllstar, false);
         renderAllstarLinks(allstar);
-        syncAudioAlertsFromAllstar(allstar);
+        if (allowAudioSync) {
+            syncAudioAlertsFromAllstar(allstar);
+        }
     }
 
     function favoriteModeLabel(mode) {
@@ -1639,7 +1661,13 @@
 
     function setStatusCardFromNetwork(element, networkPayload, mode, fallback, favorites = state.favoritesRaw) {
         const value = statusCardValueWithFavorite(networkPayload, mode, fallback, favorites);
-        setStatusCardText(element, value.text, fallback, value.title);
+        const observation = networkPayload?.observation;
+        // Keep existing card text/layout and keyed styling. Explain uncertainty
+        // in the existing tooltip rather than replacing activity indications.
+        const title = observation && observation.verified !== true
+            ? `${value.title} — Backend status unverified (${String(observation.health || 'unknown').replaceAll('_', ' ')})`
+            : value.title;
+        setStatusCardText(element, value.text, fallback, title);
     }
 
     function compareFavoriteValues(left, right, type, direction) {
@@ -2773,6 +2801,7 @@
 
         return JSON.stringify(items.map((item) => ({
             id: String(item?.id ?? ''),
+            revision: String(item?.revision ?? ''),
             target: String(item?.target ?? item?.tg ?? ''),
             mode: normalizeMode(item?.mode ?? 'BM'),
             name: String(item?.name ?? ''),
@@ -3569,7 +3598,7 @@
             return;
         }
 
-        const { allowFieldSync = false } = options;
+        const { allowFieldSync = false, allowAudioSync = true } = options;
         const system = payload.system || {};
         let statusText =
             payload.status_text ||
@@ -3648,18 +3677,22 @@
             (dvswitchLinkLooksKeyed(allstar) || !!ipsc3?.keyed)
         );
 
-        syncManagedConnectionAudio(payload, system, {
-            brandmeister: bm,
-            tgif,
-            ysf,
-            dstar,
-            p25,
-            nxdn,
-            m17,
-            ipsc3,
-        });
-        applyImmediateAllstarSnapshot(allstar);
-        announceCorrectedDirectDisconnect(directStatusCorrection, previousSystemStatusText);
+        if (allowAudioSync) {
+            syncManagedConnectionAudio(payload, system, {
+                brandmeister: bm,
+                tgif,
+                ysf,
+                dstar,
+                p25,
+                nxdn,
+                m17,
+                ipsc3,
+            });
+        }
+        applyImmediateAllstarSnapshot(allstar, allowAudioSync);
+        if (allowAudioSync) {
+            announceCorrectedDirectDisconnect(directStatusCorrection, previousSystemStatusText);
+        }
 
         if (allowFieldSync && els.modeSelect && !state.busy && !userSelectionIsHeld()) {
             if (typeof payload.selected_mode === 'string') {
@@ -3818,7 +3851,7 @@
         }
 
         if (allstar) {
-            applyImmediateAllstarSnapshot(allstar);
+            applyImmediateAllstarSnapshot(allstar, !state.busy);
         }
 
         syncAutoloadUiForMode((typeof payload.selected_mode === 'string' ? payload.selected_mode : system.selected_mode || els.modeSelect?.value || ''));
@@ -3895,22 +3928,23 @@
     }
 
     async function cleanupLostPrivateNodeIfNeeded(payload) {
-        const lost = payloadPrivateNodeLinkLost(payload);
+        const generation = payload?.lifecycle_generation;
+        const lost = typeof generation === 'string' && payloadPrivateNodeLinkLost(payload);
 
         if (!lost) {
-            state.privateNodeLossCleanupDone = false;
+            state.privateNodeLossCleanupGeneration = null;
             return;
         }
 
-        if (state.privateNodeLossCleanupInFlight || state.privateNodeLossCleanupDone || state.busy || !authAllowsActions()) {
+        if (state.privateNodeLossCleanupInFlight || state.privateNodeLossCleanupGeneration === generation || state.busy || !authAllowsActions()) {
             return;
         }
 
         state.privateNodeLossCleanupInFlight = true;
-        state.privateNodeLossCleanupDone = true;
+        state.privateNodeLossCleanupGeneration = generation;
 
         try {
-            await requestJson(state.endpoints.connect, {
+            const result = await requestJson(state.endpoints.connect, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
@@ -3918,13 +3952,20 @@
                 body: JSON.stringify({
                     action: 'private_node_lost_cleanup',
                     action_type: 'private_node_lost_cleanup',
+                    lifecycle_generation: generation,
                 }),
             });
 
-            queueStatusRefresh(250);
+            // Deferred is not success. Normal polling will re-observe the
+            // current generation; do not spin a 250ms destructive retry.
+            if (result.private_node_loss_cleaned !== true) {
+                state.privateNodeLossCleanupGeneration = null;
+            } else {
+                queueStatusRefresh(250);
+            }
         } catch (error) {
             console.error(error);
-            state.privateNodeLossCleanupDone = false;
+            state.privateNodeLossCleanupGeneration = null;
         } finally {
             state.privateNodeLossCleanupInFlight = false;
         }
@@ -3947,13 +3988,19 @@
             return state.statusRequest;
         }
 
+        const audioActionEpoch = state.audioActionEpoch;
+        const audioActionInProgress = state.busy;
         state.statusRequest = requestJson(state.endpoints.status, {
             method: 'GET',
         });
 
         try {
             const payload = await state.statusRequest;
-            applyLiveStatus(payload, { allowFieldSync: false });
+            // Keep rendering activity, but an observation spanning a local or
+            // server-side transition cannot own a spoken connection event.
+            const allowAudioSync = !audioActionInProgress && !state.busy && audioActionEpoch === state.audioActionEpoch
+                && typeof payload.lifecycle_generation === 'string';
+            applyLiveStatus(payload, { allowFieldSync: false, allowAudioSync });
             cleanupLostPrivateNodeIfNeeded(payload);
             return payload;
         } finally {
@@ -4057,6 +4104,7 @@
         const endpoint = useDirectEndpoint ? state.endpoints.direct : state.endpoints.connect;
 
         let busyReleasedEarly = false;
+        state.audioActionEpoch++;
         setBusy(true);
 
         try {
@@ -4132,6 +4180,7 @@
                 if (
                     directAllstarAction &&
                     action === 'connect' &&
+                    responsePayload.ok !== false &&
                     !isErrorStatus(actionStatusText)
                 ) {
                     /*
@@ -4146,7 +4195,7 @@
                     if (!!payload.disconnect_before_connect) {
                         markAudioSettleWindow(state.lastRequestedUiMode === 'ECHO' ? 5500 : 2200);
                     }
-                    announceImmediateActionAudio(actionStatusText);
+                    announceImmediateActionAudio(actionStatusText, action);
 
                     if (state.lastRequestedUiMode === 'ECHO') {
                         /*
@@ -4173,8 +4222,10 @@
                     ) ? 6500 : 1200;
 
                     markAudioSettleWindow(audioSettleMs);
-                    commitManagedActionAudioOwnership(actionStatusText);
-                    announceImmediateActionAudio(actionStatusText);
+                    if (responsePayload.ok !== false && !isErrorStatus(actionStatusText) &&
+                        ['connect', 'disconnect', 'disconnect_dvswitch', 'disconnect_selected'].includes(action)) {
+                        announceImmediateActionAudio(actionStatusText, action);
+                    }
                 }
             }
 
@@ -4691,6 +4742,7 @@
 
         const mode = normalizeMode(favorite.mode ?? 'BM');
         els.editFavoriteId.value = id;
+        els.editFavoriteId.dataset.revision = String(favorite.revision ?? '');
         els.editFavoriteTarget.value = String(favorite.target ?? favorite.tg ?? '').trim();
         populateEditFavoriteModes(mode);
         els.editFavoriteName.value = String(favorite.name ?? '');
@@ -4752,6 +4804,7 @@
             const body = new URLSearchParams();
             body.set('action', 'save');
             body.set('edit_id', id);
+            body.set('revision', String(els.editFavoriteId.dataset.revision ?? ''));
             body.set('target', target);
             body.set('mode', mode);
             body.set('name', name);

@@ -8,15 +8,17 @@ set -euo pipefail
 # M17D-CONFIG-DRIVEN-IDENTITY-20261125
 ROOT=/var/www/html/alltune2/m17d
 CONFIG="$ROOT/config/m17d.ini"
+source "$ROOT/../bin/alltune2-private-link.sh" || exit 1
+source "$ROOT/../bin/alltune2-m17-recovery.sh" || exit 1
 
 case "$(uname -m)" in
  aarch64|arm64)
   BIN="$ROOT/bin/m17d-arm64"
-  EXPECTED_SHA256=7dbc2b860387b1b69762b71a53eec1f9eeb158e1f183195d1b3b8208c77fc6bb
+  EXPECTED_SHA256=8cf250a26e20da92f9189a8d8818056f03f9937f31532c96281556e83894d727
   ;;
  x86_64|amd64)
   BIN="$ROOT/bin/m17amd64"
-  EXPECTED_SHA256=75d71d123ff543090862dc5eacca3d215fb8df693e976c77d8fe4afc61d9144f
+  EXPECTED_SHA256=72754c897f223aeece1c57b50b07783fbd13786786f41eb5ccba13f708563fa0
   ;;
  *)
   echo "STOP: unsupported M17D architecture: $(uname -m)" >&2
@@ -99,30 +101,78 @@ CALLSIGN="${CALLSIGN^^}"
   fail "M17 USRP send_port out of range"
 links(){ "$AST" -rx "rpt lstats $1"; }
 link_present(){ "$AST" -rx "rpt nodes $NODE" | grep -Eq "(^|[[:space:],])[TC]${PRIVATE}([[:space:],]|$)"; }
-port_owner(){ ss -lunpH | grep -E ":${USRP_LISTEN_PORT}[[:space:]]" || true; }
-cleanup(){
- local status=$?; trap - EXIT INT TERM
- echo '=== RESTORE EXISTING DIGITAL AUDIO PATH ==='
- if ((linked)); then
-  "$AST" -rx "rpt cmd $NODE ilink 1 $PRIVATE" >/dev/null 2>&1 || true
-  for _ in {1..25}; do link_present || break; sleep 0.2; done
- if link_present; then echo "WARNING: private node $PRIVATE link still shown; disconnect manually with AllStar Connect" >&2; status=1; fi
+# An empty successful socket observation is different from a failed query.
+port_owner(){
+ local sockets
+ sockets=$(timeout 2 ss -uanpH) || return 1
+ awk -v port="$USRP_LISTEN_PORT" '$4 ~ (":" port "$")' <<< "$sockets"
+}
+single_socket_owner(){
+ local owner="$1" identity="$2" rest
+ [[ "$owner" != *$'\n'* && "$owner" == *"$identity"* && "$owner" == *pid=* ]] || return 1
+ rest=${owner#*pid=}
+ [[ "$rest" != *pid=* ]]
+}
+bridge_owns_port(){
+ local owner
+ owner=$(port_owner) || return 1
+ single_socket_owner "$owner" '"Analog_Bridge"'
+}
+private_link_absent(){
+ [[ "$(private_link_state "$AST" "$NODE" "$PRIVATE")" == absent ]]
+}
+# Only the launcher that released Analog Bridge may restore it on exit.
+# Never restart it over a different owner or on an unavailable observation.
+restore_audio_path(){
+ local owner deadline
+ owner=$(port_owner) || { echo 'CRITICAL: USRP observation failed' >&2; return 1; }
+ if [[ -n "$owner" ]] && ! single_socket_owner "$owner" '"Analog_Bridge"'; then
+  echo 'CRITICAL: USRP occupied by another owner; not restoring Analog Bridge' >&2
+  return 1
  fi
+ if [[ -z "$owner" ]]; then
+  systemctl start "$SERVICE" || return 1
+ elif ! systemctl is-active --quiet "$SERVICE"; then
+  return 1
+ fi
+ deadline=$((SECONDS+15))
+ while ((SECONDS < deadline)); do
+  if bridge_owns_port && systemctl is-active --quiet "$SERVICE"; then return 0; fi
+  sleep 0.25
+ done
+ echo 'CRITICAL: Analog Bridge recovery not verified' >&2
+ return 1
+}
+cleanup(){
+ local status=$? absent=false; trap - EXIT INT TERM
+ echo '=== RESTORE EXISTING DIGITAL AUDIO PATH ==='
+ # Retire audio before relinquishing the private link or restoring the bridge.
  if [[ -n "$child" ]]; then
   kill -TERM "$child" 2>/dev/null || true
+  for _ in {1..20}; do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$child" 2>/dev/null; then
+   echo "WARNING: M17D did not exit on TERM; forcing termination" >&2
+   kill -KILL "$child" 2>/dev/null || true
+   status=1
+  fi
   wait "$child" 2>/dev/null || true
  fi
  if ((handoff)); then
-  if ! systemctl start "$SERVICE"; then echo 'CRITICAL: Analog_Bridge restart failed; inspect systemctl status analog_bridge' >&2; status=1; fi
-  if ! systemctl is-active --quiet "$SERVICE"; then echo 'CRITICAL: Analog_Bridge is not running' >&2; status=1; fi
-# systemd can be active before Analog_Bridge rebinds the configured USRP port.
-  for _ in {1..60}; do
-   [[ "$(port_owner)" == *Analog_Bridge* ]] && break
-   sleep 0.25
-  done
-  echo 'Analog_Bridge state:';systemctl is-active "$SERVICE" || true
-  echo 'USRP port ownership:';port_owner
-  if [[ "$(port_owner)" != *Analog_Bridge* ]]; then echo "CRITICAL: Analog_Bridge has not reclaimed UDP $USRP_LISTEN_PORT" >&2;status=1;fi
+  if ((linked)); then
+   # The runner attempted this link, so only it may request its removal.
+   if private_link_disconnect_verified "$AST" "$NODE" "$PRIVATE" 25 0.2; then absent=true; fi
+  elif private_link_absent; then
+   absent=true
+  fi
+  if [[ "$absent" != true ]]; then
+   echo 'CRITICAL: Private link absence not verified; audio recovery withheld' >&2
+   status=1
+  elif ! restore_audio_path; then
+   status=1
+  elif ! m17_recovery_finish "$CONFIG"; then
+   echo "CRITICAL: Recovery marker could not be cleared" >&2
+   status=1
+  fi
  fi
  exit "$status"
 }
@@ -156,34 +206,38 @@ grep -q 'CONNECT STATE' <<< "$out" || fail "Cannot parse links for $PRIVATE"
 if awk 'NR>2 && $1~/^[0-9]+$/ {found=1} END {exit found?0:1}' <<< "$out"; then
  fail "Private node $PRIVATE has live links"
 fi
-[[ -z "$(pgrep -x bmtd || true)" ]] || fail 'BMTD active'
-[[ -z "$(pgrep -x tgifd || true)" ]] || fail 'TGIFD active'
+[[ -z "$(pgrep -x bmtd || true)" && -z "$(pgrep -x bmtdamd || true)" ]] || fail 'BMTD active'
+[[ -z "$(pgrep -x tgifd || true)" && -z "$(pgrep -x tgifdamd || true)" ]] || fail 'TGIFD active'
 [[ -z "$(pgrep -x ipsc3d-arm64 || true)" && -z "$(pgrep -x ipsc3d-amd64 || true)" ]] || fail 'IPSC3D active'
 systemctl is-active --quiet "$SERVICE" || fail 'Analog_Bridge not active before handoff'
-[[ "$(port_owner)" == *Analog_Bridge* ]] || fail "Analog_Bridge does not own UDP $USRP_LISTEN_PORT"
+bridge_owns_port || fail "Analog_Bridge does not own UDP $USRP_LISTEN_PORT"
 ss -uanpH | grep -E ":${USRP_SEND_PORT}[[:space:]].*asterisk" >/dev/null || fail "Asterisk does not own USRP receive port $USRP_SEND_PORT"
-if link_present; then fail "Private node $PRIVATE already linked"; fi
+private_link_absent || fail "Private link absence not verified"
 trap cleanup EXIT
 trap 'exit 130' INT
 # A requested systemd stop is normal; cleanup still reports recovery failures.
 trap 'exit 0' TERM
 echo "=== RELEASE ANALOG_BRIDGE USRP $USRP_LISTEN_PORT ==="
+m17_recovery_begin "$CONFIG" || fail "M17 recovery record already exists or cannot be created"
 handoff=1
 systemctl stop "$SERVICE"
-for _ in {1..25}; do [[ -z "$(port_owner)" ]] && break; sleep 0.2; done
-[[ -z "$(port_owner)" ]] || fail "USRP port $USRP_LISTEN_PORT still occupied; no M17 launch"
+for _ in {1..25}; do owner=$(port_owner) || fail "USRP observation unavailable"; [[ -z "$owner" ]] && break; sleep 0.2; done
+owner=$(port_owner) || fail "USRP observation unavailable"
+[[ -z "$owner" ]] || fail "USRP port $USRP_LISTEN_PORT still occupied; no M17 launch"
 echo '=== START DIRECT M17D USRP BRIDGE ==='
 stdbuf -oL -eL "$BIN" --live-usrp-qso --host "$HOST" --port "$PORT" --module "$MODULE" --callsign "$CALLSIGN" --destination "$DESTINATION" --config "$CONFIG" &
 child=$!
 for _ in {1..30}; do
- if ss -uanpH | grep -E ":${USRP_LISTEN_PORT}[[:space:]]" >/dev/null; then break; fi
+ owner=$(port_owner) || fail "USRP observation unavailable"
+ if single_socket_owner "$owner" "pid=$child,"; then break; fi
  kill -0 "$child" 2>/dev/null || fail 'M17D exited before USRP ready'
  sleep 0.1
 done
-ss -uanpH | grep -E ":${USRP_LISTEN_PORT}[[:space:]]" >/dev/null || fail "M17D USRP port $USRP_LISTEN_PORT was not opened"
+owner=$(port_owner) || fail "USRP observation unavailable"
+single_socket_owner "$owner" "pid=$child," || fail "M17D child does not exclusively own UDP $USRP_LISTEN_PORT"
 echo "=== $NODE -> $PRIVATE TRANSCEIVE LINK ==="
-"$AST" -rx "rpt cmd $NODE ilink 3 $PRIVATE"
 linked=1
+"$AST" -rx "rpt cmd $NODE ilink 3 $PRIVATE"
 for _ in {1..30}; do link_present && break; sleep 0.2; done
 link_present || fail "Link to $PRIVATE not confirmed"
 echo '=== M17 STREAMING ACTIVE; STOP USING ALLTUNE2 DISCONNECT ==='

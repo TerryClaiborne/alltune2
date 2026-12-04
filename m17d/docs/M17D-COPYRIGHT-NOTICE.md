@@ -16,7 +16,7 @@ The M17D implementation includes the M17 reflector/network client, Codec2 audio 
 
 Copyright (c) 2026 Terry Claiborne and the AllTune2 project.
 
-Contact: kc3kmv@yahoo.com
+Contact: [AllTune2 GitHub issues](https://github.com/TerryClaiborne/alltune2/issues)
 
 All rights are reserved unless a separate license file in this repository states otherwise.
 

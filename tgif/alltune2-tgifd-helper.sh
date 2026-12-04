@@ -30,6 +30,10 @@ PID_FILE="$RUN_DIR/alltune2-tgifd.pid"
 STATE_FILE="$RUN_DIR/alltune2-tgifd.state"
 LOG_FILE="$LOG_DIR/tgifd.log"
 ALLTUNE_CFG="$APP_DIR/config.ini"
+DMR_TERM_GRACE_MS=3000
+DMR_PORT_RELEASE_INTERVAL=0.05
+source "$APP_DIR/bin/alltune2-dmr-lifecycle.sh" || exit 1
+source "$APP_DIR/bin/alltune2-private-link.sh" || exit 1
 
 json_escape() {
 python3 - <<'PY' "$1"
@@ -41,39 +45,6 @@ PY
 ensure_dirs() {
   mkdir -p "$RUN_DIR" "$LOG_DIR"
   chmod 755 "$RUN_DIR" "$LOG_DIR" || true
-}
-
-service_state() {
-  local name="$1"
-  systemctl is-active "$name" 2>/dev/null || true
-}
-
-read_ini_value() {
-  local section="$1"
-  local key="$2"
-  local file="$3"
-  awk -F= -v s="$section" -v k="$key" '
-    BEGIN{insec=0}
-    /^[[:space:]]*\[/ {
-      sec=$0
-      gsub(/^[[:space:]]*\[/,"",sec)
-      gsub(/\][[:space:]]*$/,"",sec)
-      insec=(sec==s)
-      next
-    }
-    insec && $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
-      v=$2
-      sub(/;.*/, "", v)
-      gsub(/\r/, "", v)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-      if (v ~ /^".*"$/) {
-        sub(/^"/, "", v)
-        sub(/"$/, "", v)
-      }
-      print v
-      exit
-    }
-  ' "$file" 2>/dev/null
 }
 
 write_ini_value() {
@@ -113,18 +84,6 @@ sync_from_alltune() {
   fi
 }
 
-find_pid() {
-  if [[ -f "$PID_FILE" ]]; then
-    local pid
-    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      echo "$pid"
-      return 0
-    fi
-  fi
-  pgrep -af "$BIN_FILE $CFG_FILE" 2>/dev/null | awk '{print $1; exit}' || true
-}
-
 native_audio_enabled() {
   local enabled
   enabled="$(read_ini_value "native_audio" "enabled" "$CFG_FILE")"
@@ -133,11 +92,6 @@ native_audio_enabled() {
     1|true|yes|on) return 0 ;;
     *) return 1 ;;
   esac
-}
-
-restore_legacy_audio_path() {
-  systemctl restart md380-emu >/dev/null 2>&1 || true
-  systemctl restart analog_bridge >/dev/null 2>&1 || true
 }
 
 read_target() {
@@ -152,15 +106,6 @@ read_private_node() {
   read_ini_value "private_node" "private_node" "$CFG_FILE"
 }
 
-read_tlv_rx_port() {
-  local port
-  port="$(read_ini_value "tlv" "rx_port" "$CFG_FILE")"
-  if [[ -z "$port" ]]; then
-    echo "31103"
-  else
-    echo "$port"
-  fi
-}
 
 link_present() {
   local main_node="$1"
@@ -171,16 +116,6 @@ link_present() {
   # Match token boundaries so a partial number cannot create a false hit.
   /usr/sbin/asterisk -rx "rpt nodes ${main_node}" 2>/dev/null \
     | grep -Eq "(^|[[:space:]])[TC]${private_node}([[:space:]]|$)"
-}
-
-write_state() {
-  local active="$1" target="$2" pid="${3-}"
-  cat > "$STATE_FILE" <<EOF
-active=$active
-target=$target
-pid=$pid
-EOF
-  [[ -n "$pid" ]] && echo "$pid" > "$PID_FILE" || rm -f "$PID_FILE"
 }
 
 clear_state() {
@@ -199,6 +134,7 @@ status_json() {
   "action": $(json_escape "$action"),
   "message": $(json_escape "$message"),
   "active": ${active},
+  "recovery_pending": $( [[ -z "$pid" && -e "$STATE_FILE" ]] && echo true || echo false ),
   "target": $(json_escape "$target"),
   "tgif_running": $( [[ -n "$pid" ]] && echo true || echo false ),
   "mmdvm_bridge": $(json_escape "$(service_state mmdvm_bridge)"),
@@ -225,28 +161,8 @@ ok_json() {
   exit 0
 }
 
-require_file() {
-  [[ -e "$1" ]] || fail_json "check" "Required file not found: $1"
-}
-
 disconnect_private_node() {
-  local main_node private_node
-  main_node="$(read_mynode)"
-  private_node="$(read_private_node)"
-  [[ -n "$main_node" && -n "$private_node" ]] || return 0
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 1 ${private_node}" >/dev/null 2>&1 || true
-}
-
-refresh_private_node() {
-  local main_node private_node
-  main_node="$(read_mynode)"
-  private_node="$(read_private_node)"
-  [[ -n "$main_node" && -n "$private_node" ]] || return 0
-
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 1 ${private_node}" >/dev/null 2>&1 || true
-  sleep 0.50
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 3 ${private_node}" >/dev/null 2>&1 || true
-  sleep 1.50
+  private_link_disconnect_verified /usr/sbin/asterisk "$(read_mynode)" "$(read_private_node)"
 }
 
 
@@ -266,42 +182,11 @@ wait_for_private_node_link() {
   return 0
 }
 
-settle_audio_path() {
-  # Keep the private-node refresh only. COP 6 priming removed.
-  sleep 1.25
-  refresh_private_node
-  sleep 1.25
-}
-
-stop_proc() {
-  local pid
-  pid="$(find_pid)"
-
-  if [[ -n "$pid" ]]; then
-    kill "$pid" >/dev/null 2>&1 || true
-
-    # Allow TGIFD's SIGTERM handler time to send RPTCL and close cleanly.
-    # This is a bounded wait (up to 3s), not an added fixed delay.
-    for _ in {1..30}; do
-      if ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -9 "$pid" >/dev/null 2>&1 || true
-    fi
-  fi
-
-  clear_state
-}
-
 wait_for_pid() {
   local pid=""
 
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pid="$(find_pid)"
+    pid="$(find_pid)" || return 1
     if [[ -n "$pid" ]]; then
       echo "$pid"
       return 0
@@ -342,47 +227,48 @@ tune_analog_bridge_target() {
 start_backend() {
   local target="$1"
   sync_from_alltune
-  stop_proc
-
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+  if native_audio_enabled; then
+    dmr_usrp_port >/dev/null || fail_json "start" "Invalid native USRP listen port." "$target"
+  fi
+  local existing_pid
+  existing_pid="$(find_pid)" || fail_json "start" "TGIFD process observation failed." "$target"
+  if [[ -z "$existing_pid" && -e "$STATE_FILE" ]]; then
+    fail_json "start" "TGIFD recovery pending; complete shutdown before startup." "$target"
+  fi
+  if [[ -z "$existing_pid" ]] && native_audio_enabled; then
+    dmr_recovery_permitted || fail_json "start" "USRP ownership unknown or conflicting." "$target"
+  fi
+  dmr_write_state false "$target" "" || fail_json "start" "TGIFD could not record startup recovery obligation." "$target"
+  stop_proc || fail_json "start" "TGIFD process termination unverified." "$target" "$(find_pid)"
 
   if native_audio_enabled; then
-    # Native TGIFD owns USRP directly.
-    systemctl stop analog_bridge >/dev/null 2>&1 || true
-    systemctl stop md380-emu >/dev/null 2>&1 || true
-
-    for _ in {1..20}; do
-      if ! ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
-        break
-      fi
-      sleep 0.05
-    done
-
-    if ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
-      restore_legacy_audio_path
-      fail_json "start" "USRP port 34001 is still occupied; native TGIFD not started." "$target" ""
+    if ! dmr_prepare_native_audio; then
+      dmr_abort_startup || fail_json "start" "TGIFD audio preparation failed; recovery pending." "$target"
+      fail_json "start" "TGIFD audio preparation failed; recovery verified." "$target"
     fi
   else
+    systemctl stop mmdvm_bridge >/dev/null 2>&1 || fail_json "start" "Could not stop MMDVM Bridge." "$target"
     # Original TGIF bridge path.
     systemctl restart analog_bridge >/dev/null 2>&1 || true
     tune_analog_bridge_target "$target"
   fi
 
-  (
+  if ! (
     cd "$TGIFD_DIR" || exit 1
     # TGIFD writes to log_file in tgifd.ini. Do not also redirect stdout/stderr
     # to the same file, or every TGIFD log line is duplicated.
     nohup "$BIN_FILE" "$CFG_FILE" >/dev/null 2>&1 &
-  )
+  ); then
+    dmr_abort_startup || fail_json "start" "TGIFD launch failed; recovery pending." "$target"
+    fail_json "start" "TGIFD launch failed; recovery verified." "$target"
+  fi
   local pid
   if ! pid="$(wait_for_pid)"; then
-    if native_audio_enabled; then
-      restore_legacy_audio_path
-    fi
+    dmr_abort_startup || fail_json "start" "TGIFD failed startup; recovery pending." "$target"
     fail_json "start" "TGIFD failed to start. Check /var/www/html/alltune2/logs/tgifd.log." "$target"
   fi
 
-  write_state true "$target" "$pid"
+  dmr_write_state true "$target" "$pid" || fail_json "start" "TGIFD state publication failed; recovery required." "$target" "$pid"
 
   # Do not refresh the private DVSwitch node after TGIFD is already live.
   # On faster nodes this delayed refresh can cause a second TGIF audio blip.
@@ -399,9 +285,12 @@ start_mode() {
   require_file "$BIN_FILE"
   require_file "$CFG_FILE"
   [[ -n "$tg" && "$tg" =~ ^[0-9]+$ ]] || fail_json "start" "Invalid TGIF talkgroup." "$tg"
+  dmr_start_allowed || fail_json "start" "TGIFD recovery pending or process observation failed." "$tg"
   write_ini_value "tgif" "startup_tg" "$tg" "$CFG_FILE"
   write_ini_value "tgif" "options" "StartRef=${tg};RelinkTime=60" "$CFG_FILE"
-  if [[ -n "$(find_pid)" ]]; then
+  local observed_pid
+  observed_pid="$(find_pid)" || fail_json "start" "TGIFD process observation failed." "$tg"
+  if [[ -n "$observed_pid" ]]; then
     tune_mode "$tg"
     return 0
   fi
@@ -414,6 +303,7 @@ tune_mode() {
   require_file "$BIN_FILE"
   require_file "$CFG_FILE"
   [[ -n "$tg" && "$tg" =~ ^[0-9]+$ ]] || fail_json "tune" "Invalid TGIF talkgroup." "$tg"
+  dmr_start_allowed || fail_json "tune" "TGIFD recovery pending or process observation failed." "$tg"
   write_ini_value "tgif" "startup_tg" "$tg" "$CFG_FILE"
   write_ini_value "tgif" "options" "StartRef=${tg};RelinkTime=60" "$CFG_FILE"
   sync_from_alltune
@@ -421,32 +311,44 @@ tune_mode() {
   # Fast TGIF->TGIF retune: leave Analog_Bridge, private node, and backend
   # running. The modified backend updates both local TLV and TGIF RPTO StartRef.
   local pid rxport
-  pid="$(find_pid)"
+  pid="$(find_pid)" || fail_json "check" "TGIFD process observation failed."
   if [[ -z "$pid" ]]; then
     start_backend "$tg"
   fi
-  rxport="$(read_tlv_rx_port)"
-  [[ "$rxport" =~ ^[0-9]+$ ]] || fail_json "tune" "TGIFD control receive port unavailable." "$tg" "$pid"
-  send_tlv_tune "$tg" "$rxport"
-  write_state true "$tg" "$pid"
+  rxport="$(dmr_control_rx_port "$CFG_FILE")" || fail_json "tune" "TGIFD control receive port unavailable." "$tg" "$pid"
+  send_tlv_tune "$tg" "$rxport" || fail_json "tune" "TGIFD control send failed." "$tg" "$pid"
+  dmr_write_state true "$tg" "$pid" || fail_json "tune" "TGIFD state publication failed." "$tg" "$pid"
   ok_json "tune" "TGIF talkgroup updated live." true "$tg" "$pid"
 }
 
 stop_mode() {
   local pid target
   target="$(read_target)"
-  pid="$(find_pid)"
-  stop_proc
-  disconnect_private_node
+  pid="$(find_pid)" || fail_json "stop" "TGIFD process observation failed." "$target"
+  if [[ -z "$pid" && ! -e "$STATE_FILE" ]]; then
+    ok_json "stop" "TGIFD already inactive." false "$target" ""
+  fi
+  if [[ -z "$pid" ]]; then
+    # An old state marker does not prove ownership of a currently linked node.
+    [[ "$(private_link_state /usr/sbin/asterisk "$(read_mynode)" "$(read_private_node)")" == absent ]] ||
+      fail_json "stop" "TGIFD recovery pending; private link absence not verified."
+  fi
+  stop_proc || fail_json "stop" "TGIFD process termination unverified." "${target-}" "$(find_pid)"
+  if native_audio_enabled; then
+    dmr_recovery_permitted || fail_json "stop" "USRP ownership unknown or conflicting; recovery withheld." "${target-}"
+  fi
+  disconnect_private_node || fail_json "stop" "TGIFD private link removal unverified." "$target"
   # Do not restart mmdvm_bridge after TGIFD disconnect.
   # Other DVSwitch modes start mmdvm_bridge when they need it.
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
 
   # Native TGIFD temporarily owns USRP directly. Restore the normal
   # Analog_Bridge/md380 path when TGIF releases ownership.
   if native_audio_enabled; then
-    restore_legacy_audio_path
+    dmr_restore_audio || fail_json "stop" "TGIFD audio recovery unverified." "$target"
+  else
+    systemctl stop mmdvm_bridge >/dev/null 2>&1 || fail_json "stop" "Could not stop MMDVM Bridge." "$target"
   fi
+  clear_state
 
   # Do not pass the old PID to status_json after stop. The process was
   # already stopped, so passing the stale PID made tgif_running report true.
@@ -456,10 +358,13 @@ stop_mode() {
 status_mode() {
   ensure_dirs
   local pid target
-  pid="$(find_pid)"
+  pid="$(find_pid)" || fail_json "check" "TGIFD process observation failed."
   target="$(read_target)"
   if [[ -n "$pid" ]]; then
     ok_json "status" "TGIFD is active." true "$target" "$pid"
+  fi
+  if [[ -e "$STATE_FILE" ]]; then
+    ok_json "status" "TGIFD stopped; recovery remains unverified." false "$target" ""
   fi
   ok_json "status" "TGIFD is not active." false "$target" ""
 }

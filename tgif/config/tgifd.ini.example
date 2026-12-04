@@ -15,6 +15,8 @@ options = StartRef=9990;RelinkTime=60
 
 [behavior]
 receive_timeout_ms = 1000
+handshake_timeout_seconds = 5
+rx_idle_end_ms = 1500
 keepalive_seconds = 5
 protocol_assert_seconds = 30
 soft_refresh_trigger_missed = 2
@@ -31,6 +33,14 @@ mynode = "YOUR_ALLSTAR_NODE"
 private_node = "YOUR_DVSWITCH_NODE"
 autoload_mode = transceive
 
+
+[control]
+# Local TLV control; TX host/port are used by legacy audio only.
+rx_port = 31103
+timeout_ms = 1000
+tx_host = 127.0.0.1
+tx_port = 31100
+inbound_slot = 2
 
 [native_audio]
 enabled = true

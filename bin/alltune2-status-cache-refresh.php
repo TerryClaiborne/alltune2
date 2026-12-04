@@ -6,14 +6,14 @@ require_once dirname(__DIR__) . '/app/Support/StatusHelperCache.php';
 use App\Support\StatusHelperCache;
 
 $key = trim((string) ($argv[1] ?? ''));
-$commands = [
-    'bm' => 'sudo -n ' . escapeshellarg(dirname(__DIR__) . '/bmtd/alltune2-bmtd-helper.sh') . ' status',
-    'tgif' => 'sudo -n ' . escapeshellarg(dirname(__DIR__) . '/tgif/alltune2-tgifd-helper.sh') . ' status',
-    'm17' => 'sudo -n ' . escapeshellarg(dirname(__DIR__) . '/m17d/alltune2-m17d-helper.sh') . ' status',
-    'ipsc3' => 'sudo -n ' . escapeshellarg(dirname(__DIR__) . '/ipsc3/alltune2-ipsc3d-helper.sh') . ' status',
+$scripts = [
+    'bm' => 'bmtd/alltune2-bmtd-helper.sh',
+    'tgif' => 'tgif/alltune2-tgifd-helper.sh',
+    'm17' => 'm17d/alltune2-m17d-helper.sh',
+    'ipsc3' => 'ipsc3/alltune2-ipsc3d-helper.sh',
 ];
 
-if (!isset($commands[$key])) {
+if (!isset($scripts[$key])) {
     exit(2);
 }
 
@@ -28,20 +28,24 @@ if ($lockHandle === false || !@flock($lockHandle, LOCK_EX | LOCK_NB)) {
 }
 
 try {
-    $scriptPath = match ($key) {
-        'bm' => dirname(__DIR__) . '/bmtd/alltune2-bmtd-helper.sh',
-        'tgif' => dirname(__DIR__) . '/tgif/alltune2-tgifd-helper.sh',
-        'm17' => dirname(__DIR__) . '/m17d/alltune2-m17d-helper.sh',
-        'ipsc3' => dirname(__DIR__) . '/ipsc3/alltune2-ipsc3d-helper.sh',
-    };
+    $scriptPath = dirname(__DIR__) . '/' . $scripts[$key];
+    $revision = StatusHelperCache::revision($key);
     if (!is_file($scriptPath)) {
+        StatusHelperCache::recordFailure($key, 'missing_helper', $revision);
         exit(0);
     }
 
-    $revision = StatusHelperCache::revision($key);
-    $output = shell_exec('/usr/bin/timeout --kill-after=2s 12s ' . $commands[$key] . ' 2>&1');
-    $decoded = is_string($output) ? json_decode(trim($output), true) : null;
-    if (is_array($decoded)) {
+    $lines = [];
+    $code = 0;
+    exec('/usr/bin/timeout --kill-after=2s 12s sudo -n '
+        . escapeshellarg($scriptPath) . ' status 2>&1', $lines, $code);
+    $decoded = json_decode(implode("\n", $lines), true);
+    if ($code !== 0) {
+        StatusHelperCache::recordFailure($key, in_array($code, [124, 137], true) ? 'timeout' : 'command_failed', $revision);
+    } elseif (!is_array($decoded) || ($decoded['ok'] ?? null) !== true
+        || ($decoded['action'] ?? null) !== 'status' || !is_bool($decoded['active'] ?? null)) {
+        StatusHelperCache::recordFailure($key, 'invalid_status', $revision);
+    } else {
         StatusHelperCache::put($key, $decoded, $revision);
     }
 } finally {

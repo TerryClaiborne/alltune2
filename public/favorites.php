@@ -8,6 +8,8 @@ require_once dirname(__DIR__) . '/app/Support/Config.php';
 require_once dirname(__DIR__) . '/app/Support/AppAuth.php';
 require_once dirname(__DIR__) . '/app/Support/AppCsrf.php';
 
+require_once dirname(__DIR__) . '/app/Support/FavoritesStore.php';
+
 use App\Support\AppAuth;
 use App\Support\Config;
 
@@ -77,42 +79,11 @@ $appName = 'AllTune2';
 $dataDir = dirname(__DIR__) . '/data';
 $favoritesPath = $dataDir . '/favorites.txt';
 
-if (!is_dir($dataDir)) {
-    @mkdir($dataDir, 0775, true);
-}
-
-if (!is_file($favoritesPath)) {
-    @file_put_contents($favoritesPath, '');
-}
+$store = new \App\Support\FavoritesStore($favoritesPath);
 
 function normalize_mode(string $mode): string
 {
-    $value = strtoupper(trim($mode));
-
-    if (in_array($value, ['ALLSTAR', 'ALLSTAR LINK', 'ALLSTARLINK'], true)) {
-        return 'ASL';
-    }
-
-    if (in_array($value, ['ECHO', 'ECHO LINK', 'ECHOLINK', 'EL', 'E/L'], true)) {
-        return 'ECHO';
-    }
-
-    if (in_array($value, ['D-STAR', 'D STAR', 'DSTAR'], true)) {
-        return 'DSTAR';
-    }
-
-    if (in_array($value, ['P-25', 'P 25', 'P25'], true)) {
-        return 'P25';
-    }
-
-    if (in_array($value, ['N-XDN', 'N XDN', 'NXDN'], true)) {
-        return 'NXDN';
-    }
-
-    return match ($value) {
-        'BM', 'TGIF', 'ASL', 'ECHO', 'YSF', 'DSTAR', 'P25', 'NXDN', 'M17', 'IPSC3' => $value,
-        default => 'BM',
-    };
+    return \App\Support\FavoritesStore::mode($mode);
 }
 
 function mode_display_label(string $mode): string
@@ -254,81 +225,6 @@ function favorites_sort_indicator(string $key, string $currentKey, string $curre
     return $currentDirection === 'asc' ? '▲' : '▼';
 }
 
-function load_favorites(string $path): array
-{
-    if (!is_file($path)) {
-        return [];
-    }
-
-    $lines = file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-
-    if (!is_array($lines)) {
-        return [];
-    }
-
-    $favorites = [];
-
-    foreach ($lines as $index => $line) {
-        $parts = explode('|', $line);
-
-        $target = trim((string) ($parts[0] ?? ''));
-        $name = trim((string) ($parts[1] ?? ''));
-        $description = trim((string) ($parts[2] ?? ''));
-        $mode = normalize_mode((string) ($parts[3] ?? 'BM'));
-        $ipsc3Slot = $mode === 'IPSC3' && in_array((string) ($parts[4] ?? ''), ['1', '2'], true)
-            ? (string) $parts[4]
-            : ($mode === 'IPSC3' ? '1' : '');
-        $ipsc3Server = $mode === 'IPSC3' && in_array((string) ($parts[5] ?? ''), ['us', 'vk', 'freedmr_uk', 'uk', 'nz'], true)
-            ? (string) $parts[5]
-            : ($mode === 'IPSC3' ? 'us' : '');
-
-        if ($target === '') {
-            continue;
-        }
-
-        $favorites[] = [
-            'id' => (string) $index,
-            'target' => $target,
-            'name' => $name,
-            'description' => $description,
-            'mode' => $mode,
-            'ipsc3_slot' => $ipsc3Slot,
-            'ipsc3_server' => $ipsc3Server,
-        ];
-    }
-
-    return array_values($favorites);
-}
-
-function save_favorites(string $path, array $favorites): bool
-{
-    $lines = [];
-
-    foreach ($favorites as $favorite) {
-        $target = trim((string) ($favorite['target'] ?? ''));
-        $name = trim((string) ($favorite['name'] ?? ''));
-        $description = trim((string) ($favorite['description'] ?? ''));
-        $mode = normalize_mode((string) ($favorite['mode'] ?? 'BM'));
-        $ipsc3Slot = $mode === 'IPSC3' && in_array((string) ($favorite['ipsc3_slot'] ?? ''), ['1', '2'], true)
-            ? (string) $favorite['ipsc3_slot']
-            : ($mode === 'IPSC3' ? '1' : '');
-
-        if ($target === '') {
-            continue;
-        }
-
-        $ipsc3Server = $mode === 'IPSC3'
-            ? (string) ($favorite['ipsc3_server'] ?? 'us')
-            : '';
-        $lines[] = implode('|', [$target, $name, $description, $mode, $ipsc3Slot, $ipsc3Server]);
-    }
-
-    $content = $lines === [] ? '' : implode(PHP_EOL, $lines) . PHP_EOL;
-
-    return file_put_contents($path, $content, LOCK_EX) !== false;
-}
-
-$favorites = load_favorites($favoritesPath);
 $favoriteSortKey = normalize_favorites_sort_key((string) ($_POST['sort'] ?? $_GET['sort'] ?? 'mode'));
 $favoriteSortDirection = normalize_favorites_sort_direction((string) ($_POST['dir'] ?? $_GET['dir'] ?? 'asc'));
 $message = '';
@@ -343,132 +239,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$authCanWrite) {
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $action = trim((string) ($_POST['action'] ?? ''));
 
-    if ($action === 'save') {
-        $editId = trim((string) ($_POST['edit_id'] ?? ''));
-        $target = trim((string) ($_POST['target'] ?? ''));
-        $name = trim((string) ($_POST['name'] ?? ''));
-        $description = trim((string) ($_POST['description'] ?? ''));
-        $mode = normalize_mode((string) ($_POST['mode'] ?? 'BM'));
-        $ipsc3Slot = $mode === 'IPSC3'
-            ? trim((string) ($_POST['ipsc3_slot'] ?? '1'))
-            : '';
-
-        $ipsc3Server = $mode === 'IPSC3'
-            ? strtolower(trim((string) ($_POST['ipsc3_server'] ?? 'us')))
-            : '';
-
-        if ($mode === 'IPSC3' && !in_array($ipsc3Server, ['us', 'vk', 'freedmr_uk', 'uk', 'nz'], true)) {
-            $message = 'Invalid IPSC3 server.';
-            $messageType = 'error';
-        } elseif ($mode === 'IPSC3' && !in_array($ipsc3Slot, ['1', '2'], true)) {
-            $message = 'IPSC3 timeslot must be 1 or 2.';
-            $messageType = 'error';
-        } elseif ($target === '') {
-            $message = 'Target is required.';
-            $messageType = 'error';
-        } elseif ($mode === 'DSTAR' && !$dstarAvailable) {
-            $message = 'D-Star favorites cannot be saved until D-Star is enabled in config.ini and the DVSwitch script is available.';
-            $messageType = 'error';
-        } elseif ($mode === 'P25' && !$p25Available) {
-            $message = 'P25 favorites cannot be saved until P25 is enabled in config.ini and the DVSwitch script is available.';
-            $messageType = 'error';
-        } elseif ($mode === 'NXDN' && !$nxdnAvailable) {
-            $message = 'NXDN favorites cannot be saved until NXDN is enabled in config.ini and the DVSwitch script is available.';
-            $messageType = 'error';
-        } else {
-            $updated = false;
-
-            if ($editId !== '') {
-                foreach ($favorites as &$favorite) {
-                    if ((string) $favorite['id'] === $editId) {
-                        $favorite['target'] = $target;
-                        $favorite['name'] = $name;
-                        $favorite['description'] = $description;
-                        $favorite['mode'] = $mode;
-                        $favorite['ipsc3_slot'] = $ipsc3Slot;
-                        $favorite['ipsc3_server'] = $ipsc3Server;
-                        $updated = true;
-                        break;
-                    }
-                }
-                unset($favorite);
-
-                if (!$updated) {
-                    $message = 'Selected favorite no longer exists. Refresh the page and try again.';
-                    $messageType = 'error';
-                }
-            } else {
-                $favorites[] = [
-                    'id' => (string) count($favorites),
-                    'target' => $target,
-                    'name' => $name,
-                    'description' => $description,
-                    'mode' => $mode,
-                    'ipsc3_slot' => $ipsc3Slot,
-                    'ipsc3_server' => $ipsc3Server,
-                ];
+    try {
+        if ($action === 'save') {
+            $row = \App\Support\FavoritesStore::input($_POST);
+            $mode = $row['mode'];
+            if (($mode === 'DSTAR' && !$dstarAvailable) || ($mode === 'P25' && !$p25Available)
+                || ($mode === 'NXDN' && !$nxdnAvailable)) {
+                throw new \InvalidArgumentException('This digital mode must be enabled in config.ini and the DVSwitch script available.');
             }
-
-            if ($editId === '' || $updated) {
-                if (save_favorites($favoritesPath, $favorites)) {
-                    header('Location: /alltune2/public/favorites.php?saved=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
-                    exit;
-                }
-
-                $message = 'Unable to save favorites.txt.';
-                $messageType = 'error';
-            }
+            $store->save($row, trim((string) ($_POST['edit_id'] ?? '')), (string) ($_POST['revision'] ?? ''), false);
+            header('Location: /alltune2/public/favorites.php?saved=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
+            exit;
         }
-    }
-
-    if ($action === 'remove_selected') {
-        $removeIds = $_POST['remove_ids'] ?? [];
-
-        if (!is_array($removeIds) || $removeIds === []) {
-            $message = 'No favorites selected.';
-            $messageType = 'error';
-        } else {
-            $removeSet = array_map('strval', $removeIds);
-
-            $favorites = array_values(array_filter(
-                $favorites,
-                static fn(array $favorite): bool => !in_array((string) $favorite['id'], $removeSet, true)
-            ));
-
-            if (save_favorites($favoritesPath, $favorites)) {
-                header('Location: /alltune2/public/favorites.php?removed=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
-                exit;
-            }
-
-            $message = 'Unable to update favorites.txt.';
-            $messageType = 'error';
+        if ($action === 'remove_selected' || $action === 'remove_one') {
+            $ids = $action === 'remove_selected' ? ($_POST['remove_ids'] ?? []) : [trim((string) ($_POST['remove_id'] ?? ''))];
+            if (!is_array($ids) || $ids === [] || $ids === ['']) throw new \InvalidArgumentException('No favorites selected.');
+            $store->remove(array_map('strval', $ids), (string) ($_POST['revision'] ?? ''));
+            header('Location: /alltune2/public/favorites.php?removed=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
+            exit;
         }
-    }
-
-    if ($action === 'remove_one') {
-        $removeId = trim((string) ($_POST['remove_id'] ?? ''));
-
-        if ($removeId === '') {
-            $message = 'No favorite selected.';
-            $messageType = 'error';
-        } else {
-            $favorites = array_values(array_filter(
-                $favorites,
-                static fn(array $favorite): bool => (string) $favorite['id'] !== $removeId
-            ));
-
-            if (save_favorites($favoritesPath, $favorites)) {
-                header('Location: /alltune2/public/favorites.php?removed=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
-                exit;
-            }
-
-            $message = 'Unable to update favorites.txt.';
-            $messageType = 'error';
-        }
+    } catch (\InvalidArgumentException | \RuntimeException $error) {
+        $message = $error->getMessage();
+        $messageType = 'error';
     }
 }
 
-$favorites = load_favorites($favoritesPath);
+try {
+    $favorites = $store->read();
+} catch (\RuntimeException $error) {
+    $favorites = [];
+    $message = $error->getMessage();
+    $messageType = 'error';
+}
 sort_favorites_for_display($favorites, $favoriteSortKey, $favoriteSortDirection);
 
 if (isset($_GET['saved'])) {
@@ -494,11 +296,16 @@ if ($editId !== '' && !$authCanWrite) {
 
 if ($editId !== '') {
     foreach ($favorites as $favorite) {
-        if ((string) $favorite['id'] === $editId) {
+        if ((string) $favorite['id'] === $editId && (!isset($_GET['revision']) || hash_equals($favorite['revision'], (string) $_GET['revision']))) {
             $editFavorite = $favorite;
             break;
         }
     }
+}
+
+if ($editId !== '' && $editFavorite === null) {
+    $message = 'Favorites changed. Refresh and try again.';
+    $messageType = 'error';
 }
 
 $formTarget = $editFavorite['target'] ?? '';
@@ -1696,6 +1503,7 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
                     <?= \App\Support\AppCsrf::inputHtml() ?>
                     <input type="hidden" name="action" value="save">
                     <input type="hidden" name="edit_id" value="<?= e($editFavorite['id'] ?? '') ?>">
+                    <input type="hidden" name="revision" value="<?= e($editFavorite['revision'] ?? '') ?>">
                     <input type="hidden" name="sort" value="<?= e($favoriteSortKey) ?>">
                     <input type="hidden" name="dir" value="<?= e($favoriteSortDirection) ?>">
 
@@ -1841,6 +1649,7 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
                             <?php foreach ($favorites as $favorite): ?>
                                 <?php
                                     $editUrl = '/alltune2/public/favorites.php?edit=' . rawurlencode((string) $favorite['id'])
+                                        . '&revision=' . rawurlencode($favorite['revision'])
                                         . '&sort=' . rawurlencode($favoriteSortKey)
                                         . '&dir=' . rawurlencode($favoriteSortDirection);
                                 ?>
@@ -1883,6 +1692,7 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
                                             <input type="hidden" name="sort" value="<?= e($favoriteSortKey) ?>">
                                             <input type="hidden" name="dir" value="<?= e($favoriteSortDirection) ?>">
                                             <input type="hidden" name="remove_id" value="<?= e($favorite['id']) ?>">
+                                            <input type="hidden" name="revision" value="<?= e($favorite['revision']) ?>">
                                             <button type="submit" class="favorite-remove-button"<?= $formDisabled ?>>Remove</button>
                                         </form>
                                     </td>

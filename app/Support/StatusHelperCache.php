@@ -29,26 +29,47 @@ final class StatusHelperCache
 
         $raw = @file_get_contents($path);
         $decoded = is_string($raw) ? json_decode($raw, true) : null;
-        if (!is_array($decoded) || !isset($decoded['cached_at'], $decoded['data']) || !is_array($decoded['data'])) {
+        if (!is_array($decoded) || !isset($decoded['cached_at']) || !array_key_exists('data', $decoded)
+            || ($decoded['data'] !== null && !is_array($decoded['data']))) {
             return null;
         }
 
         return $decoded;
     }
 
-    public static function data(string $key, int $maxAgeSeconds = 300): ?array
+    // One atomic record read supplies both last-known data and its provenance.
+    // Display retention is not confirmation of a successful observation.
+    public static function observation(string $key, int $maxAgeSeconds = 300): array
     {
         $entry = self::read($key);
-        if ($entry === null) {
-            return null;
+        $now = time();
+        $at = (int) ($entry['cached_at'] ?? 0);
+        $age = $at > 0 && $at <= $now ? $now - $at : null;
+        $data = $age !== null && $age <= max(1, $maxAgeSeconds) ? ($entry['data'] ?? null) : null;
+        $error = $entry['refresh_error'] ?? null;
+        $health = $error !== null ? 'refresh_failed' : (
+            $data === null ? ($entry === null || $at === 0 ? 'checking' : 'expired') : (
+                ($data['ok'] ?? null) === true && is_bool($data['active'] ?? null)
+                    ? 'verified' : 'invalid_status'
+            )
+        );
+        if ($health === 'verified' && $key === 'ipsc3' && ($data['active'] ?? false) === true) {
+            if (($data['target_verified'] ?? null) === false) $health = 'target_unverified';
+            elseif (($data['target_config_matches'] ?? null) === false) $health = 'target_config_mismatch';
         }
+        return [
+            'data' => $data,
+            'health' => $health,
+            'verified' => $health === 'verified',
+            'age_seconds' => $age,
+            'refresh_error' => $error,
+            'observed_active' => $health === 'verified' ? $data['active'] : null,
+        ];
+    }
 
-        $cachedAt = (int) ($entry['cached_at'] ?? 0);
-        if ($cachedAt <= 0 || time() - $cachedAt > max(1, $maxAgeSeconds)) {
-            return null;
-        }
-
-        return $entry['data'];
+    public static function data(string $key, int $maxAgeSeconds = 300): ?array
+    {
+        return self::observation($key, $maxAgeSeconds)['data'];
     }
 
     public static function age(string $key): ?int
@@ -58,10 +79,33 @@ final class StatusHelperCache
             return null;
         }
         $cachedAt = (int) ($entry['cached_at'] ?? 0);
-        return $cachedAt > 0 ? max(0, time() - $cachedAt) : null;
+        return $cachedAt > 0 && $cachedAt <= time() ? time() - $cachedAt : null;
     }
 
     public static function put(string $key, array $data, ?string $expectedRevision = null): bool
+    {
+        return self::write($key, $expectedRevision, static fn (?array $old): array => [
+            'cached_at' => time(),
+            'data' => $data,
+        ]);
+    }
+
+    // Failed observations are not fresh connection evidence. Keep the last
+    // successful data and timestamp, and independently track retry eligibility.
+    public static function recordFailure(string $key, string $reason, string $expectedRevision): bool
+    {
+        if (!in_array($reason, ['missing_helper', 'timeout', 'command_failed', 'invalid_status'], true)) {
+            throw new \InvalidArgumentException('Unknown refresh failure reason.');
+        }
+        return self::write($key, $expectedRevision, static fn (?array $old): array => [
+            'cached_at' => (int) ($old['cached_at'] ?? 0),
+            'data' => $old['data'] ?? null,
+            'last_failed_at' => time(),
+            'refresh_error' => $reason,
+        ]);
+    }
+
+    private static function write(string $key, ?string $expectedRevision, callable $record): bool
     {
         self::assertKey($key);
         $dir = self::directory();
@@ -81,11 +125,9 @@ final class StatusHelperCache
             if ($expectedRevision !== null && self::revision($key) !== $expectedRevision) {
                 return false;
             }
-            $payload = json_encode([
-                'cached_at' => time(),
+            $payload = json_encode($record(self::read($key)) + [
                 'revision' => bin2hex(random_bytes(16)),
                 'key' => $key,
-                'data' => $data,
             ], JSON_UNESCAPED_SLASHES);
             if ($payload === false) {
                 return false;
@@ -113,31 +155,38 @@ final class StatusHelperCache
         return is_string($raw) ? hash('sha256', $raw) : '';
     }
 
+    public static function refreshCandidate(string $preferredKey = ''): string
+    {
+        $preferredKey = in_array($preferredKey, self::KEYS, true) ? $preferredKey : '';
+        $activeTtl = 15;
+        $idleTtl = 60;
+        $candidate = '';
+        $candidateOverdue = -1;
+        $now = time();
+
+        foreach (self::KEYS as $key) {
+            $entry = self::read($key);
+            $ttl = $key === $preferredKey ? $activeTtl : $idleTtl;
+            $cachedAt = (int) ($entry['cached_at'] ?? 0);
+            $failedAt = (int) ($entry['last_failed_at'] ?? 0);
+            // Wall-clock changes must not defer refresh indefinitely.
+            $last = max($cachedAt <= $now ? $cachedAt : 0, $failedAt <= $now ? $failedAt : 0);
+            $overdue = $last > 0 ? $now - $last - $ttl : PHP_INT_MAX;
+            if ($overdue >= 0 && $overdue > $candidateOverdue) {
+                $candidate = $key;
+                $candidateOverdue = $overdue;
+            }
+        }
+        return $candidate;
+    }
+
     public static function maybeScheduleRefresh(string $preferredKey = ''): void
     {
         $dir = self::directory();
         if (!is_dir($dir) || !is_writable($dir)) {
             return;
         }
-
-        $preferredKey = in_array($preferredKey, self::KEYS, true) ? $preferredKey : '';
-        $activeTtl = 15;
-        $idleTtl = 60;
-        $candidate = '';
-        $candidateOverdue = -1;
-
-        foreach (self::KEYS as $key) {
-            $age = self::age($key);
-            $ttl = $key === $preferredKey ? $activeTtl : $idleTtl;
-            $effectiveAge = $age ?? PHP_INT_MAX;
-            $overdue = $effectiveAge === PHP_INT_MAX ? PHP_INT_MAX : $effectiveAge - $ttl;
-            if ($overdue >= 0 && $overdue > $candidateOverdue) {
-                $candidate = $key;
-                $candidateOverdue = $overdue;
-            }
-        }
-
-        if ($candidate === '') {
+        if (self::refreshCandidate($preferredKey) === '') {
             return;
         }
 
@@ -153,7 +202,23 @@ final class StatusHelperCache
             clearstatcache(true, $launchStamp);
             $lastLaunch = (int) @filemtime($launchStamp);
             // A new, empty file has a current mtime; defer at most two seconds.
-            if ($lastLaunch > 0 && time() - $lastLaunch < 2) {
+            if ($lastLaunch > 0 && $lastLaunch <= time() && time() - $lastLaunch < 2) {
+                return;
+            }
+            // Do not spawn workers that would immediately exit on the busy lock.
+            $workerLock = @fopen($dir . '/refresh.lock', 'c');
+            if ($workerLock === false) {
+                return;
+            }
+            $idle = flock($workerLock, LOCK_EX | LOCK_NB);
+            fclose($workerLock);
+            if (!$idle) {
+                return;
+            }
+            // Recompute under launch serialization, after another request may
+            // have published a more recent observation.
+            $candidate = self::refreshCandidate($preferredKey);
+            if ($candidate === '') {
                 return;
             }
             $worker = dirname(__DIR__, 2) . '/bin/alltune2-status-cache-refresh.php';

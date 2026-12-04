@@ -30,6 +30,10 @@ PID_FILE="$RUN_DIR/alltune2-ipsc3d.pid"
 STATE_FILE="$RUN_DIR/alltune2-ipsc3d.state"
 LOG_FILE="$LOG_DIR/ipsc3d.log"
 ALLTUNE_CFG="$APP_DIR/config.ini"
+DMR_TERM_GRACE_MS=3000
+DMR_PORT_RELEASE_INTERVAL=0.05
+source "$APP_DIR/bin/alltune2-dmr-lifecycle.sh" || exit 1
+source "$APP_DIR/bin/alltune2-private-link.sh" || exit 1
 
 json_escape() {
 python3 - <<'PY' "$1"
@@ -41,39 +45,6 @@ PY
 ensure_dirs() {
   mkdir -p "$RUN_DIR" "$LOG_DIR"
   chmod 755 "$RUN_DIR" "$LOG_DIR" || true
-}
-
-service_state() {
-  local name="$1"
-  systemctl is-active "$name" 2>/dev/null || true
-}
-
-read_ini_value() {
-  local section="$1"
-  local key="$2"
-  local file="$3"
-  awk -F= -v s="$section" -v k="$key" '
-    BEGIN{insec=0}
-    /^[[:space:]]*\[/ {
-      sec=$0
-      gsub(/^[[:space:]]*\[/,"",sec)
-      gsub(/\][[:space:]]*$/,"",sec)
-      insec=(sec==s)
-      next
-    }
-    insec && $1 ~ "^[[:space:]]*" k "[[:space:]]*$" {
-      v=$2
-      sub(/;.*/, "", v)
-      gsub(/\r/, "", v)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-      if (v ~ /^".*"$/) {
-        sub(/^"/, "", v)
-        sub(/"$/, "", v)
-      }
-      print v
-      exit
-    }
-  ' "$file" 2>/dev/null
 }
 
 write_ini_value() {
@@ -110,29 +81,6 @@ sync_from_alltune() {
   if [[ -n "$dvnode" ]]; then
     write_ini_value "private_node" "private_node" "$dvnode" "$CFG_FILE"
   fi
-}
-
-find_pid() {
-  local pid exe path
-  if [[ -f "$PID_FILE" ]]; then
-    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
-    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-      path="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
-      if [[ "$path" == "$BIN_FILE" ]]; then
-        echo "$pid"
-        return 0
-      fi
-    fi
-  fi
-
-  for exe in /proc/[0-9]*/exe; do
-    [[ -e "$exe" ]] || continue
-    path="$(readlink -f "$exe" 2>/dev/null || true)"
-    if [[ "$path" == "$BIN_FILE" ]]; then
-      basename "$(dirname "$exe")"
-      return 0
-    fi
-  done
 }
 
 m17_running() {
@@ -210,11 +158,6 @@ native_audio_enabled() {
   esac
 }
 
-restore_legacy_audio_path() {
-  systemctl restart md380-emu >/dev/null 2>&1 || true
-  systemctl restart analog_bridge >/dev/null 2>&1 || true
-}
-
 read_mynode() {
   read_ini_value "private_node" "mynode" "$CFG_FILE"
 }
@@ -223,15 +166,6 @@ read_private_node() {
   read_ini_value "private_node" "private_node" "$CFG_FILE"
 }
 
-read_tlv_rx_port() {
-  local port
-  port="$(read_ini_value "tlv" "rx_port" "$CFG_FILE")"
-  if [[ -z "$port" ]]; then
-    echo "31103"
-  else
-    echo "$port"
-  fi
-}
 
 link_present() {
   local main_node="$1"
@@ -244,22 +178,13 @@ link_present() {
     | grep -Eq "(^|[[:space:]])[TC]${private_node}([[:space:]]|$)"
 }
 
-write_state() {
-  local active="$1" target="$2" pid="${3-}"
-  cat > "$STATE_FILE" <<EOF
-active=$active
-target=$target
-pid=$pid
-EOF
-  [[ -n "$pid" ]] && echo "$pid" > "$PID_FILE" || rm -f "$PID_FILE"
-}
-
 clear_state() {
   rm -f "$STATE_FILE" "$PID_FILE"
 }
 
 status_json() {
   local ok="$1" action="$2" message="$3" active="$4" target="$5" pid="$6"
+  local verified="${7:-null}" slot="${8:-}" matches="${9:-null}"
   local main_node private_node link="false"
   main_node="$(read_mynode)"
   private_node="$(read_private_node)"
@@ -270,7 +195,11 @@ status_json() {
   "action": $(json_escape "$action"),
   "message": $(json_escape "$message"),
   "active": ${active},
+  "recovery_pending": $( [[ -z "$pid" && -e "$STATE_FILE" ]] && echo true || echo false ),
   "target": $(json_escape "$target"),
+  "target_verified": ${verified},
+  "slot": $(json_escape "$slot"),
+  "target_config_matches": ${matches},
   "ipsc3d_running": $( [[ -n "$pid" ]] && echo true || echo false ),
   "mmdvm_bridge": $(json_escape "$(service_state mmdvm_bridge)"),
   "analog_bridge": $(json_escape "$(service_state analog_bridge)"),
@@ -292,32 +221,12 @@ fail_json() {
 
 ok_json() {
   local action="$1" message="$2" active="$3" target="${4-}" pid="${5-}"
-  status_json true "$action" "$message" "$active" "$target" "$pid"
+  status_json true "$action" "$message" "$active" "$target" "$pid" "${6:-null}" "${7:-}" "${8:-null}"
   exit 0
 }
 
-require_file() {
-  [[ -e "$1" ]] || fail_json "check" "Required file not found: $1"
-}
-
 disconnect_private_node() {
-  local main_node private_node
-  main_node="$(read_mynode)"
-  private_node="$(read_private_node)"
-  [[ -n "$main_node" && -n "$private_node" ]] || return 0
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 1 ${private_node}" >/dev/null 2>&1 || true
-}
-
-refresh_private_node() {
-  local main_node private_node
-  main_node="$(read_mynode)"
-  private_node="$(read_private_node)"
-  [[ -n "$main_node" && -n "$private_node" ]] || return 0
-
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 1 ${private_node}" >/dev/null 2>&1 || true
-  sleep 0.50
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 3 ${private_node}" >/dev/null 2>&1 || true
-  sleep 1.50
+  private_link_disconnect_verified /usr/sbin/asterisk "$(read_mynode)" "$(read_private_node)"
 }
 
 
@@ -337,42 +246,11 @@ wait_for_private_node_link() {
   return 0
 }
 
-settle_audio_path() {
-  # Keep the private-node refresh only. COP 6 priming removed.
-  sleep 1.25
-  refresh_private_node
-  sleep 1.25
-}
-
-stop_proc() {
-  local pid
-  pid="$(find_pid)"
-
-  if [[ -n "$pid" ]]; then
-    kill "$pid" >/dev/null 2>&1 || true
-
-    # Allow IPSC3D's SIGTERM handler time to send RPTCL and close cleanly.
-    # This is a bounded wait (up to 3s), not an added fixed delay.
-    for _ in {1..30}; do
-      if ! kill -0 "$pid" 2>/dev/null; then
-        break
-      fi
-      sleep 0.1
-    done
-
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -9 "$pid" >/dev/null 2>&1 || true
-    fi
-  fi
-
-  clear_state
-}
-
 wait_for_pid() {
   local pid=""
 
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pid="$(find_pid)"
+    pid="$(find_pid)" || return 1
     if [[ -n "$pid" ]]; then
       echo "$pid"
       return 0
@@ -384,23 +262,77 @@ wait_for_pid() {
 }
 
 send_tlv_tune() {
-  local tg="$1"
-  local slot="$2"
-  local rx_port="$3"
-  python3 - "$tg" "$slot" "$rx_port" <<'PY'
-import socket, sys
-tg = sys.argv[1].encode()
-slot = sys.argv[2].encode()
-port = int(sys.argv[3])
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-pkts = [
-    bytes([0x03, len(tg)]) + tg,
-    bytes([0x05, len(b"txTg=" + tg)]) + (b"txTg=" + tg),
-    bytes([0x05, len(b"txSlot=" + slot)]) + (b"txSlot=" + slot),
-]
-for pkt in pkts:
-    sock.sendto(pkt, ("127.0.0.1", port))
-sock.close()
+  local tg="$1" slot="$2" rx_port="$3" native="${4:-false}"
+  python3 - "$tg" "$slot" "$rx_port" "$native" <<'PY'
+import secrets, socket, sys, time
+text, slot, port, native = sys.argv[1:]
+if not text.isascii() or not text.isdigit() or len(text) > 8 or not 1 <= int(text) <= 16777215 or slot not in ('1', '2'):
+    sys.exit('Invalid IPSC3 retune target')
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.connect(('127.0.0.1', int(port)))
+    if native == 'true':
+        request_id = secrets.token_hex(16)
+        issued = time.monotonic_ns()
+        payload = f'{request_id}:{issued}:{int(text)}:{slot}'.encode('ascii')
+        sock.send(bytes([0x09, len(payload)]) + payload)
+        # Single send: never retry an operation with an unknown outcome.
+        deadline = time.monotonic() + 3.0
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                sock.settimeout(remaining)
+                reply = sock.recv(512)
+                prefix = (request_id + ':').encode('ascii')
+                if len(reply) < 2 or reply[0] != 0x0a or reply[1] != len(reply)-2 or not reply[2:].startswith(prefix):
+                    continue
+                result = reply[2+len(prefix):]
+                if result != b'applied':
+                    sys.exit('IPSC3 local retune rejected or incomplete')
+                break
+        except OSError:
+            sys.exit('IPSC3 local retune outcome unverified')
+    else:
+        tg, slot = text.encode(), slot.encode()
+        for tag, payload in ((0x03, tg), (0x05, b'txTg='+tg), (0x05, b'txSlot='+slot)):
+            sock.send(bytes([tag, len(payload)]) + payload)
+PY
+}
+
+valid_tune_target() {
+  [[ "$1" =~ ^[0-9]{1,8}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 16777215 ))
+}
+
+write_tune_settings() {
+  # One private INI replacement for the related target and slot values.
+  python3 - "$CFG_FILE" "$1" "$2" <<'PY'
+import configparser, os, stat, sys, tempfile
+path, tg, slot = sys.argv[1:]
+cp = configparser.ConfigParser(interpolation=None)
+cp.optionxform = str
+with open(path) as f:
+    cp.read_file(f)
+if not cp.has_section('ipsc3'):
+    cp.add_section('ipsc3')
+cp['ipsc3']['startup_tg'] = tg
+cp['ipsc3']['default_slot'] = slot
+cp['ipsc3']['options'] = ''
+meta = os.stat(path, follow_symlinks=False)
+if not stat.S_ISREG(meta.st_mode):
+    raise ValueError('Expected regular private configuration')
+fd, tmp = tempfile.mkstemp(prefix='.ipsc3-tune-', dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, 'w') as f:
+        os.fchown(f.fileno(), meta.st_uid, meta.st_gid)
+        os.fchmod(f.fileno(), stat.S_IMODE(meta.st_mode))
+        cp.write(f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
 PY
 }
 
@@ -419,48 +351,48 @@ start_backend() {
     fail_json "start" "M17D is still present; IPSC3D not started." "$target" "$(find_pid)"
   fi
   sync_from_alltune
-  stop_proc
-
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
+  if native_audio_enabled; then
+    dmr_usrp_port >/dev/null || fail_json "start" "Invalid native USRP listen port." "$target"
+  fi
+  local existing_pid
+  existing_pid="$(find_pid)" || fail_json "start" "IPSC3D process observation failed." "$target"
+  if [[ -z "$existing_pid" && -e "$STATE_FILE" ]]; then
+    fail_json "start" "IPSC3D recovery pending; complete shutdown before startup." "$target"
+  fi
+  if [[ -z "$existing_pid" ]] && native_audio_enabled; then
+    dmr_recovery_permitted || fail_json "start" "USRP ownership unknown or conflicting." "$target"
+  fi
+  dmr_write_state false "$target" "" || fail_json "start" "IPSC3D could not record startup recovery obligation." "$target"
+  stop_proc || fail_json "start" "IPSC3D process termination unverified." "$target" "$(find_pid)"
 
   if native_audio_enabled; then
-    # Native IPSC3D owns USRP directly. Analog_Bridge/md380 must release it.
-    systemctl stop analog_bridge >/dev/null 2>&1 || true
-    systemctl stop md380-emu >/dev/null 2>&1 || true
-
-    # Allow the old UDP owner to release 34001 before IPSC3D starts.
-    for _ in {1..20}; do
-      if ! ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
-        break
-      fi
-      sleep 0.05
-    done
-
-    if ss -lunp 2>/dev/null | grep -q ':34001[[:space:]]'; then
-      restore_legacy_audio_path
-      fail_json "start" "USRP port 34001 is still occupied; native IPSC3D not started." "$target" ""
+    if ! dmr_prepare_native_audio; then
+      dmr_abort_startup || fail_json "start" "IPSC3D audio preparation failed; recovery pending." "$target"
+      fail_json "start" "IPSC3D audio preparation failed; recovery verified." "$target"
     fi
   else
+    systemctl stop mmdvm_bridge >/dev/null 2>&1 || fail_json "start" "Could not stop MMDVM Bridge." "$target"
     # Original IPSC3 audio path.
     systemctl restart analog_bridge >/dev/null 2>&1 || true
     tune_analog_bridge_target "$target"
   fi
 
-  (
+  if ! (
     cd "$IPSC3D_DIR" || exit 1
     # IPSC3D writes to log_file in ipsc3d.ini. Do not also redirect stdout/stderr
     # to the same file, or every IPSC3D log line is duplicated.
     nohup "$BIN_FILE" "$CFG_FILE" >/dev/null 2>&1 &
-  )
+  ); then
+    dmr_abort_startup || fail_json "start" "IPSC3D launch failed; recovery pending." "$target"
+    fail_json "start" "IPSC3D launch failed; recovery verified." "$target"
+  fi
   local pid
   if ! pid="$(wait_for_pid)"; then
-    if native_audio_enabled; then
-      restore_legacy_audio_path
-    fi
+    dmr_abort_startup || fail_json "start" "IPSC3D failed startup; recovery pending." "$target"
     fail_json "start" "IPSC3D failed to start. Check /var/www/html/alltune2/logs/ipsc3d.log." "$target"
   fi
 
-  write_state true "$target" "$pid"
+  dmr_write_state true "$target" "$pid" || fail_json "start" "IPSC3D state publication failed; recovery required." "$target" "$pid"
 
   # Do not refresh the private DVSwitch node after IPSC3D is already live.
   # On faster nodes this delayed refresh can cause a second IPSC3 audio blip.
@@ -468,6 +400,10 @@ start_backend() {
   # reporting success to the web UI.
   wait_for_private_node_link
 
+  # Process/link startup is not yet a verified local target observation.
+  if native_audio_enabled; then
+    ok_json "start" "IPSC3D started." true "$target" "$pid" false
+  fi
   ok_json "start" "IPSC3D started." true "$target" "$pid"
 }
 
@@ -479,29 +415,22 @@ start_mode() {
   require_file "$BIN_FILE"
   require_file "$CFG_FILE"
 
-  [[ -n "$tg" && "$tg" =~ ^[0-9]+$ ]] || fail_json "start" "Invalid IPSC3 talkgroup." "$tg"
+  valid_tune_target "$tg" || fail_json "start" "Invalid IPSC3 talkgroup." "$tg"
+  tg="$((10#$tg))"
   [[ "$slot" =~ ^[12]$ ]] || fail_json "start" "Invalid IPSC3 timeslot. Use 1 or 2." "$tg"
 
   server="$(normalize_server "$server")"     || fail_json "start" "Invalid IPSC3 server." "$tg"
 
+  dmr_start_allowed || fail_json "start" "IPSC3D recovery pending or process observation failed." "$tg"
   previous_server="$(read_server)"
-  apply_server_profile "$server"
-
-  write_ini_value "ipsc3" "startup_tg" "$tg" "$CFG_FILE"
-  write_ini_value "ipsc3" "default_slot" "$slot" "$CFG_FILE"
-  write_ini_value "ipsc3" "options" "" "$CFG_FILE"
-
-  if [[ -n "$(find_pid)" ]]; then
-    if [[ "$previous_server" == "$server" ]]; then
-      tune_mode "$tg" "$slot" "$server"
-      return 0
-    fi
-
-    # Server changed: IPSC3D must reconnect to the new master.
-    # Preserve the private-node architecture; only restart the native backend.
-    start_backend "$tg"
+  local observed_pid
+  observed_pid="$(find_pid)" || fail_json "start" "IPSC3D process observation failed." "$tg"
+  if [[ -n "$observed_pid" && "$previous_server" == "$server" ]]; then
+    tune_mode "$tg" "$slot" "$server"
     return 0
   fi
+  apply_server_profile "$server"
+  write_tune_settings "$tg" "$slot" || fail_json "start" "IPSC3D target configuration update failed." "$tg"
 
   start_backend "$tg"
 }
@@ -514,92 +443,142 @@ tune_mode() {
   require_file "$BIN_FILE"
   require_file "$CFG_FILE"
 
-  [[ -n "$tg" && "$tg" =~ ^[0-9]+$ ]] || fail_json "tune" "Invalid IPSC3 talkgroup." "$tg"
+  valid_tune_target "$tg" || fail_json "tune" "Invalid IPSC3 talkgroup." "$tg"
+  tg="$((10#$tg))"
   [[ "$slot" =~ ^[12]$ ]] || fail_json "tune" "Invalid IPSC3 timeslot. Use 1 or 2." "$tg"
 
   server="$(normalize_server "$server")"     || fail_json "tune" "Invalid IPSC3 server." "$tg"
 
+  dmr_start_allowed || fail_json "tune" "IPSC3D recovery pending or process observation failed." "$tg"
   previous_server="$(read_server)"
-  apply_server_profile "$server"
+  pid="$(find_pid)" || fail_json "check" "IPSC3D process observation failed."
 
-  write_ini_value "ipsc3" "startup_tg" "$tg" "$CFG_FILE"
-  write_ini_value "ipsc3" "default_slot" "$slot" "$CFG_FILE"
-  write_ini_value "ipsc3" "options" "" "$CFG_FILE"
-  sync_from_alltune
-
-  pid="$(find_pid)"
-
-  if [[ -z "$pid" ]]; then
-    start_backend "$tg"
-  fi
-
-  if [[ "$previous_server" != "$server" ]]; then
-    # Host/port/key are read only at IPSC3D startup.
-    # A server change therefore requires a backend reconnect.
+  if [[ -z "$pid" || "$previous_server" != "$server" ]]; then
+    apply_server_profile "$server"
+    write_tune_settings "$tg" "$slot" || fail_json "tune" "IPSC3D target configuration update failed." "$tg" "$pid"
+    sync_from_alltune
     start_backend "$tg"
     return 0
   fi
 
-  # Same server: retain the proven fast TG/TS live retune.
-  rxport="$(read_tlv_rx_port)"
-  [[ "$rxport" =~ ^[0-9]+$ ]] || fail_json "tune" "IPSC3D control receive port unavailable." "$tg" "$pid"
+  # Native same-server retune: apply TG and slot in one local transaction.
+  # Do not persist the requested target or publish success before its reply.
+  rxport="$(dmr_control_rx_port "$CFG_FILE")" || fail_json "tune" "IPSC3D control receive port unavailable." "$tg" "$pid"
+  local native=false
+  if native_audio_enabled; then
+    native=true
+  else
+    # Preserve the existing legacy path and its bridge configuration sync.
+    apply_server_profile "$server"
+    write_tune_settings "$tg" "$slot" || fail_json "tune" "IPSC3D target configuration update failed." "$tg" "$pid"
+    sync_from_alltune
+  fi
+  send_tlv_tune "$tg" "$slot" "$rxport" "$native" || fail_json "tune" "IPSC3D retune rejected or outcome unverified." "$(read_target)" "$pid"
+  if [[ "$native" == true ]]; then
+    write_tune_settings "$tg" "$slot" || fail_json "tune" "IPSC3D retune applied but configuration publication failed." "$tg" "$pid"
+  fi
+  dmr_write_state true "$tg" "$pid" || fail_json "tune" "IPSC3D state publication failed." "$tg" "$pid"
 
-  send_tlv_tune "$tg" "$slot" "$rxport"
-  write_state true "$tg" "$pid"
+  if [[ "$native" == true ]]; then
+    ok_json "tune" "IPSC3 talkgroup updated live." true "$tg" "$pid" true "$slot" true
+  fi
   ok_json "tune" "IPSC3 talkgroup updated live." true "$tg" "$pid"
 }
 
 stop_mode() {
   local pid target
   target="$(read_target)"
-  pid="$(find_pid)"
-  stop_proc
-  if [[ -n "$(find_pid)" ]]; then
-    fail_json "stop" "IPSC3D process is still present after stop." "$target" "$(find_pid)"
+  pid="$(find_pid)" || fail_json "stop" "IPSC3D process observation failed." "$target"
+  if [[ -z "$pid" && ! -e "$STATE_FILE" ]]; then
+    ok_json "stop" "IPSC3D already inactive." false "$target" ""
   fi
-  disconnect_private_node
-
-  local main_node private_node
-  main_node="$(read_mynode)"
-  private_node="$(read_private_node)"
-
-  # A stop is not complete until the configured public/private-node link is actually
-  # gone. Break early on success, but allow a bounded 5 seconds for app_rpt
-  # to reflect the disconnect. Never report success while the old IPSC3 link
-  # is still present, because the next backend must start from an idle private node.
-  for _ in {1..20}; do
-    if ! link_present "$main_node" "$private_node"; then
-      break
-    fi
-    sleep 0.25
-  done
-
-  if link_present "$main_node" "$private_node"; then
-    fail_json "stop" "IPSC3D stopped but private node ${private_node:-configured private node} is still linked; next backend not started." "$target" ""
+  if [[ -z "$pid" ]]; then
+    # An old state marker does not prove ownership of a currently linked node.
+    [[ "$(private_link_state /usr/sbin/asterisk "$(read_mynode)" "$(read_private_node)")" == absent ]] ||
+      fail_json "stop" "IPSC3D recovery pending; private link absence not verified."
   fi
+  stop_proc || fail_json "stop" "IPSC3D process termination unverified." "${target-}" "$(find_pid)"
+  if native_audio_enabled; then
+    dmr_recovery_permitted || fail_json "stop" "USRP ownership unknown or conflicting; recovery withheld." "${target-}"
+  fi
+  disconnect_private_node || fail_json "stop" "IPSC3D private link removal unverified." "$target"
 
   # Do not restart mmdvm_bridge after IPSC3D disconnect.
   # Other DVSwitch modes start mmdvm_bridge when they need it.
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
 
   # Native IPSC3D temporarily owns the USRP audio path. Restore the
   # normal Analog_Bridge/md380 path when IPSC3D releases ownership.
   if native_audio_enabled; then
-    restore_legacy_audio_path
+    dmr_restore_audio || fail_json "stop" "IPSC3D audio recovery unverified." "$target"
+  else
+    systemctl stop mmdvm_bridge >/dev/null 2>&1 || fail_json "stop" "Could not stop MMDVM Bridge." "$target"
   fi
+  clear_state
 
   # Do not pass the old PID to status_json after stop. The process was
   # already stopped, so passing the stale PID made ipsc3d_running report true.
   ok_json "stop" "Returned to normal mode." false "$target" ""
 }
 
+# No write or replay of an uncertain retune: ask the running client for its
+# actual local target/slot. A nonce and expected PID prevent stale replies.
+read_native_target() {
+  python3 - "$1" "$2" <<'PYQUERY'
+import secrets, socket, sys, time
+port, expected_pid = map(int, sys.argv[1:])
+nonce = secrets.token_hex(16).encode('ascii')
+prefix = nonce + b':state:'
+try:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.connect(('127.0.0.1', port))
+        sock.send(bytes([0x0b, len(nonce)]) + nonce)
+        deadline = time.monotonic() + 0.5
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            sock.settimeout(remaining)
+            reply = sock.recv(512)
+            if len(reply) < 2 or reply[0] != 0x0a or reply[1] != len(reply)-2 or not reply[2:].startswith(prefix):
+                continue
+            fields = reply[2+len(prefix):].split(b':')
+            if len(fields) != 3 or not all(x.isdigit() and len(x) <= 10 for x in fields):
+                continue
+            pid, tg, slot = map(int, fields)
+            if pid != expected_pid:
+                continue
+            if not 1 <= tg <= 16777215 or slot not in (1, 2):
+                sys.exit(1)
+            print(tg, slot)
+            break
+except (OSError, ValueError):
+    sys.exit(1)
+PYQUERY
+}
+
 status_mode() {
   ensure_dirs
   local pid target
-  pid="$(find_pid)"
+  pid="$(find_pid)" || fail_json "check" "IPSC3D process observation failed."
   target="$(read_target)"
   if [[ -n "$pid" ]]; then
+    if native_audio_enabled; then
+      local port result actual slot saved_slot confirmed_pid
+      saved_slot="$(read_ini_value ipsc3 default_slot "$CFG_FILE")"
+      if port="$(dmr_control_rx_port "$CFG_FILE")" && result="$(read_native_target "$port" "$pid")" &&
+         confirmed_pid="$(find_pid)" && [[ "$confirmed_pid" == "$pid" ]]; then
+        read -r actual slot <<< "$result"
+        if [[ "$actual" == "$target" && "$slot" == "$saved_slot" ]]; then
+          ok_json "status" "IPSC3D local target verified." true "$actual" "$pid" true "$slot" true
+        fi
+        ok_json "status" "IPSC3D running target differs from saved settings; explicit retune required to synchronize." true "$actual" "$pid" true "$slot" false
+      fi
+      ok_json "status" "IPSC3D running; local target unverified." true "$target" "$pid" false
+    fi
     ok_json "status" "IPSC3D is active." true "$target" "$pid"
+  fi
+  if [[ -e "$STATE_FILE" ]]; then
+    ok_json "status" "IPSC3D stopped; recovery remains unverified." false "$target" ""
   fi
   ok_json "status" "IPSC3D is not active." false "$target" ""
 }

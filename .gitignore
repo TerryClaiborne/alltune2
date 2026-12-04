@@ -54,6 +54,7 @@ tgif/*.log.*
 
 # Local user data
 data/favorites.txt
+/data/favorites.txt.lock
 
 bmtd/config/bmtd.ini
 

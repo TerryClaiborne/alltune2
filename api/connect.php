@@ -9,6 +9,9 @@ require_once dirname(__DIR__) . '/app/Support/AppAuth.php';
 require_once dirname(__DIR__) . '/app/Support/ApiAuthGuard.php';
 require_once dirname(__DIR__) . '/app/Support/StatusHelperCache.php';
 
+require_once dirname(__DIR__) . '/app/Support/LifecycleAuthority.php';
+
+use App\Support\LifecycleAuthority;
 use App\Support\ApiAuthGuard;
 use App\Support\Config;
 use App\Support\StatusHelperCache;
@@ -110,9 +113,23 @@ function bm_receive_tune(string $target): array
     return bm_receive_run('tune', $target);
 }
 
+/* Every BM/TGIF stop caller must observe the same failure contract.
+ * Never clear session state or start another network after a rejected stop. */
+function require_dmr_stop_result(array $result, string $runningKey, string $payloadKey, string $label): array
+{
+    if (($result['ok'] ?? false) !== true ||
+        ($result['active'] ?? null) !== false ||
+        ($result[$runningKey] ?? null) !== false ||
+        ($result['recovery_pending'] ?? null) !== false) {
+        $_SESSION['last_status'] = 'ERROR: ' . $label . ' STOP FAILED; DESTINATION NOT STARTED';
+        respond(session_payload($_SESSION['last_status'], ['ok' => false, $payloadKey => $result]), 503);
+    }
+    return $result;
+}
+
 function bm_receive_stop(): array
 {
-    return bm_receive_run('stop');
+    return require_dmr_stop_result(bm_receive_run('stop'), 'bmtd_running', 'bm_receive', 'BMTD');
 }
 
 
@@ -179,7 +196,7 @@ function tgifd_tune(string $target): array
 
 function tgifd_stop(): array
 {
-    return tgifd_run('stop');
+    return require_dmr_stop_result(tgifd_run('stop'), 'tgif_running', 'tgifd', 'TGIFD');
 }
 
 function m17d_run(string $action, ?string $target = null): array
@@ -220,7 +237,11 @@ function ipsc3d_run(string $action, ?string $target = null, ?string $slot = null
     $result = json_decode($raw, true);
 
     if (is_array($result)) {
-        StatusHelperCache::put('ipsc3', $result);
+        if (($result['ok'] ?? false) === true) {
+            StatusHelperCache::put('ipsc3', $result);
+        } else {
+            StatusHelperCache::recordFailure('ipsc3', 'command_failed', StatusHelperCache::revision('ipsc3'));
+        }
         return $result;
     }
 
@@ -244,108 +265,29 @@ function ipsc3d_status_running(array $status): bool
     return !empty($status['ipsc3d_running']) || !empty($status['active']);
 }
 
-function process_matches_any_path(array $paths): bool
-{
-    foreach ($paths as $path) {
-        $path = trim((string) $path);
-        if ($path === '') {
-            continue;
-        }
-        $output = trim(shell_run('pgrep -f -- ' . escapeshellarg($path) . ' 2>/dev/null || true'));
-        if ($output !== '') {
-            return true;
-        }
-    }
-    return false;
-}
-
-function m17d_process_present(): bool
-{
-    $base = dirname(__DIR__) . '/m17d/bin/';
-    return process_matches_any_path([
-        $base . 'm17d-arm64',
-        $base . 'm17amd64',
-    ]);
-}
-
-function ipsc3d_process_present(): bool
-{
-    $base = dirname(__DIR__) . '/ipsc3/bin/';
-    return process_matches_any_path([
-        $base . 'ipsc3d-arm64',
-        $base . 'ipsc3d-amd64',
-    ]);
-}
-
-/*
- * Best-effort runtime probes for cross-network handoffs.
- * A broken helper must not make an unrelated network depend on stale
- * M17/IPSC3 state when the corresponding daemon is not even present.
- * If a daemon process is present, fail closed and let its verified stop path
- * own the transition.
- */
+// A failed helper observation cannot establish that recovery completed.
 function m17d_runtime_status(): array
 {
-    $status = m17d_run('status');
-    if (!empty($status['ok'])) {
-        return $status;
-    }
-    if (!m17d_process_present()) {
-        return [
-            'ok' => true,
-            'active' => false,
-            'running' => false,
-            'ready' => false,
-            'target' => '',
-            'status_degraded' => true,
-            'message' => 'M17D helper status unavailable, but no M17D process is present.',
-        ];
-    }
-    $status['running'] = true;
-    $status['status_degraded'] = true;
-    return $status;
+    return m17d_run('status');
 }
 
 function ipsc3d_runtime_status(): array
 {
-    $status = ipsc3d_run('status');
-    if (!empty($status['ok'])) {
-        return $status;
-    }
-    if (!ipsc3d_process_present()) {
-        return [
-            'ok' => true,
-            'active' => false,
-            'ipsc3d_running' => false,
-            'target' => '',
-            'status_degraded' => true,
-            'message' => 'IPSC3D helper status unavailable, but no IPSC3D process is present.',
-        ];
-    }
-    $status['ipsc3d_running'] = true;
-    $status['status_degraded'] = true;
-    return $status;
+    return ipsc3d_run('status');
 }
 
 function acquire_native_lifecycle_lock(): void
 {
-    $lockPath = dirname(__DIR__) . '/run/alltune2-native-lifecycle.lock';
-    $handle = @fopen($lockPath, 'c');
-    if ($handle === false) {
-        respond(session_payload('ERROR: NATIVE BACKEND LIFECYCLE LOCK UNAVAILABLE', ['ok' => false]), 503);
+    if (!LifecycleAuthority::acquire()) {
+        respond(['ok' => false, 'status_text' => 'ERROR: NODE TRANSITION BUSY OR LOCK UNAVAILABLE'], 409);
     }
+}
 
-    $deadline = microtime(true) + 30.0;
-    do {
-        if (@flock($handle, LOCK_EX | LOCK_NB)) {
-            $GLOBALS['native_lifecycle_lock_handle'] = $handle;
-            return;
-        }
-        usleep(100000);
-    } while (microtime(true) < $deadline);
-
-    @fclose($handle);
-    respond(session_payload('ERROR: ANOTHER DIGITAL BACKEND TRANSITION IS STILL IN PROGRESS', ['ok' => false]), 409);
+function begin_native_lifecycle_transition(): void
+{
+    if (!LifecycleAuthority::advance()) {
+        respond(['ok' => false, 'status_text' => 'ERROR: LIFECYCLE GENERATION UNAVAILABLE'], 503);
+    }
 }
 
 function require_m17_status(): array
@@ -369,11 +311,11 @@ function require_ipsc3_status(): array
 function stop_m17_and_verify_recovery(): array
 {
     $stopped = m17d_run('stop');
-    if (empty($stopped['ok']) || m17d_status_running($stopped) || empty($stopped['audio_recovered'])) {
+    if (empty($stopped['ok']) || m17d_status_running($stopped) || empty($stopped['audio_recovered']) || ($stopped['recovery_pending'] ?? null) !== false) {
         respond(session_payload('ERROR: M17 AUDIO PATH RECOVERY FAILED; DESTINATION NOT STARTED', ['ok' => false, 'm17d' => $stopped]), 503);
     }
     $verify = require_m17_status();
-    if (m17d_status_running($verify) || empty($verify['audio_recovered'])) {
+    if (m17d_status_running($verify) || empty($verify['audio_recovered']) || ($verify['recovery_pending'] ?? null) !== false) {
         respond(session_payload('ERROR: M17D STILL PRESENT OR AUDIO RECOVERY UNVERIFIED; DESTINATION NOT STARTED', ['ok' => false, 'm17d' => $verify]), 503);
     }
     return $stopped;
@@ -382,11 +324,11 @@ function stop_m17_and_verify_recovery(): array
 function stop_ipsc3_and_verify(): array
 {
     $stopped = ipsc3d_run('stop');
-    if (empty($stopped['ok']) || ipsc3d_status_running($stopped)) {
+    if (empty($stopped['ok']) || ipsc3d_status_running($stopped) || ($stopped['recovery_pending'] ?? null) !== false) {
         respond(session_payload('ERROR: IPSC3D STOP FAILED; DESTINATION NOT STARTED', ['ok' => false, 'ipsc3d' => $stopped]), 503);
     }
     $verify = require_ipsc3_status();
-    if (ipsc3d_status_running($verify)) {
+    if (ipsc3d_status_running($verify) || ($verify['recovery_pending'] ?? null) !== false) {
         respond(session_payload('ERROR: IPSC3D PROCESS STILL PRESENT; DESTINATION NOT STARTED', ['ok' => false, 'ipsc3d' => $verify]), 503);
     }
     return $stopped;
@@ -1184,52 +1126,6 @@ function sync_last_direct_target_from_tracking(?string $excludedNode = null): vo
     unset($_SESSION['last_mode'], $_SESSION['last_target'], $_SESSION['pending_target']);
 }
 
-function disconnect_selected_dvswitch_link(string $myNode, string $dvSwitchNode): void
-{
-    if ($dvSwitchNode === '') {
-        return;
-    }
-
-    if (bm_receive_is_active()) {
-        bm_receive_stop();
-        pause_seconds(0.5);
-
-        clear_runtime_targets();
-        return;
-    }
-
-    if (tgifd_is_active()) {
-        tgifd_stop();
-        pause_seconds(0.5);
-
-        asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-        pause_seconds(0.5);
-
-        clear_runtime_targets();
-        return;
-    }
-
-    $lastMode = active_managed_dvswitch_mode();
-    $dmrNetwork = normalize_mode((string) ($_SESSION['dmr_network'] ?? ''));
-
-    $hasDmrRuntime = in_array($dmrNetwork, ['BM', 'TGIF', 'IPSC3'], true);
-    $hasYsfRuntime = in_array($lastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true);
-
-    if ($hasDmrRuntime || $hasYsfRuntime) {
-        dvswitch_disconnect_mode($lastMode);
-        pause_seconds(1.0);
-    }
-
-    asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-    pause_seconds(0.5);
-
-    clear_dvswitch_link_state();
-
-    if ($hasYsfRuntime || $hasDmrRuntime) {
-        unset($_SESSION['last_mode'], $_SESSION['last_target'], $_SESSION['pending_target']);
-    }
-}
-
 function clear_dmr_session_state(): void
 {
     unset($_SESSION['pending_tg']);
@@ -1370,11 +1266,6 @@ function disconnect_dvswitch_runtime(string $myNode, string $dvSwitchNode): void
         tgifd_stop();
         pause_seconds(0.5);
 
-        if ($dvSwitchNode !== '') {
-            asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-            pause_seconds(0.5);
-        }
-
         clear_runtime_targets();
 
         return;
@@ -1440,11 +1331,6 @@ function disconnect_only_dvswitch_link(string $myNode, string $dvSwitchNode): vo
     if (tgifd_is_active()) {
         tgifd_stop();
         pause_seconds(0.5);
-
-        if ($dvSwitchNode !== '') {
-            asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-            pause_seconds(0.5);
-        }
 
         clear_runtime_targets();
         return;
@@ -1593,6 +1479,93 @@ $request = request_data();
 $action = strtolower(trim((string) ($request['action'] ?? $request['action_type'] ?? '')));
 $rawTarget = trim((string) ($request['target'] ?? $request['tgNum'] ?? ''));
 
+// Resolve a private-row disconnect to the same verified backend stop path
+// as Disconnect DVSwitch. Never treat it as an ordinary direct-link drop.
+if ($action === 'disconnect_selected') {
+    $privateNode = trim($config->getString('DVSWITCH_NODE', ''));
+    $requestedNode = preg_replace('/[^0-9]/', '', (string) ($request['selected_node'] ?? '')) ?? '';
+    if (ctype_digit($privateNode) && $requestedNode === $privateNode) {
+        $action = 'disconnect_dvswitch';
+    }
+}
+
+// Every command capable of changing links acquires the SAME authority before
+// observing ownership or changing session state. A cleanup request is only
+// an observation hint, never unconditional permission to stop a backend.
+if (in_array($action, ['connect', 'disconnect', 'disconnect_all', 'disconnect_dvswitch',
+    'disconnect_selected', 'private_node_lost_cleanup', 'switch_private_mode', 'send_dtmf'], true)) {
+    acquire_native_lifecycle_lock();
+    if ($action === 'private_node_lost_cleanup') {
+        $decision = LifecycleAuthority::cleanupDecision(
+            $request['lifecycle_generation'] ?? null,
+            (float) ($_SESSION['private_node_grace_until'] ?? 0),
+            static fn (): string => read_private_link_mode(
+                $config->getString('MYNODE', ''), $config->getString('DVSWITCH_NODE', '')
+            )
+        );
+        if ($decision !== 'authorized') {
+            respond([
+                'ok' => true,
+                'private_node_loss_cleaned' => false,
+                'private_node_cleanup_deferred' => true,
+                'cleanup_reason' => $decision,
+            ]);
+        }
+    }
+    // An unfinished shutdown is neither a live connection nor verified idle.
+    // Only an explicit Disconnect DVSwitch may retry a sole pending native owner.
+    // Never use an old marker to unlink an unproven current connection.
+    if ($action !== 'disconnect_selected' && $action !== 'send_dtmf') {
+        $observations = [
+            'BM' => [bm_receive_status(true), 'bmtd_running'],
+            'TGIF' => [tgifd_status(true), 'tgif_running'],
+            'IPSC3' => [ipsc3d_runtime_status(), 'ipsc3d_running'],
+            'M17' => [m17d_runtime_status(), 'running'],
+        ];
+        $pending = [];
+        $running = [];
+        foreach ($observations as $backend => [$observed, $runningKey]) {
+            if (($observed['ok'] ?? null) !== true ||
+                !is_bool($observed['active'] ?? null) ||
+                !is_bool($observed[$runningKey] ?? null) ||
+                !is_bool($observed['recovery_pending'] ?? null)) {
+                respond(['ok' => false, 'status_text' => 'ERROR: ' . $backend . ' STATUS UNVERIFIED; TRANSITION BLOCKED'], 503);
+            }
+            if ($observed['active'] || $observed[$runningKey]) {
+                $running[] = $backend;
+            }
+            if (($observed['recovery_pending'] ?? false) === true) {
+                $pending[] = $backend;
+            }
+        }
+        if (count($running) > 1) {
+            respond(['ok' => false, 'status_text' => 'ERROR: MULTIPLE NATIVE OWNERS; TRANSITION BLOCKED',
+                'running_backends' => $running], 409);
+        }
+        if ($pending !== []) {
+            $owner = $pending[0];
+            if ($action !== 'disconnect_dvswitch' || count($pending) !== 1 || $running !== [] ||
+                read_private_link_mode($config->getString('MYNODE', ''), $config->getString('DVSWITCH_NODE', '')) !== 'absent') {
+                respond(['ok' => false, 'status_text' => 'ERROR: NATIVE RECOVERY PENDING; TRANSITION BLOCKED',
+                    'recovery_pending' => $pending], 409);
+            }
+            begin_native_lifecycle_transition();
+            match ($owner) {
+                'BM' => bm_receive_stop(),
+                'TGIF' => tgifd_stop(),
+                'IPSC3' => stop_ipsc3_and_verify(),
+                'M17' => stop_m17_and_verify_recovery(),
+                default => throw new LogicException('Unknown native recovery owner'),
+            };
+            clear_runtime_targets();
+            $_SESSION['last_status'] = 'DISCONNECTED: ' . $owner . ' RECOVERY VERIFIED';
+            respond(session_payload($_SESSION['last_status'], ['recovery_pending' => []]));
+        }
+    }
+    begin_native_lifecycle_transition();
+}
+
+
 /* A private-node row mode change is not a network Connect or retune. */
 if ($action === 'switch_private_mode') {
     $myNode = trim($config->getString('MYNODE', ''));
@@ -1605,7 +1578,6 @@ if ($action === 'switch_private_mode') {
         respond(['ok' => false, 'status_text' => 'ERROR: INVALID PRIVATE NODE MODE REQUEST'], 422);
     }
 
-    acquire_native_lifecycle_lock();
     enforce_dvswitch_link_mode($myNode, $dvSwitchNode, $requestedMode, true);
     $_SESSION['autoload_dvswitch_mode'] = $requestedMode;
     $label = $requestedMode === 'local_monitor' ? 'LOCAL MONITOR' : 'TRANSCEIVE';
@@ -1621,25 +1593,6 @@ if ($action === 'switch_private_mode') {
     ]);
 }
 
-/*
- * TEMPORARY BM REQUEST TRACE
- * Diagnostic only: no behavior changes.
- */
-@file_put_contents(
-    dirname(__DIR__) . '/logs/connect-request-debug.log',
-    sprintf(
-        "%s pid=%d action=%s mode=%s target=%s selected=%s last=%s dmr=%s\n",
-        date('Y-m-d H:i:s.u'),
-        getmypid(),
-        (string) ($request['action'] ?? $request['action_type'] ?? ''),
-        (string) ($request['mode'] ?? ''),
-        $rawTarget,
-        (string) ($_SESSION['selected_mode'] ?? ''),
-        (string) ($_SESSION['last_mode'] ?? ''),
-        (string) ($_SESSION['dmr_active_network'] ?? '')
-    ),
-    FILE_APPEND | LOCK_EX
-);
 $ipsc3Slot = trim((string) ($request['ipsc3_slot'] ?? '1'));
 $ipsc3Server = strtolower(trim((string) ($request['ipsc3_server'] ?? ($_SESSION['ipsc3_server'] ?? 'us'))));
 
@@ -1760,15 +1713,8 @@ if ($action === 'connect' && $mode === 'BM') {
         '/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh';
 
     if (is_file($bmFastHelper)) {
-        $bmFastStatusRaw = trim(
-            shell_run(
-                'sudo ' .
-                escapeshellarg($bmFastHelper) .
-                ' status'
-            )
-        );
-
-        $bmFastStatus = json_decode($bmFastStatusRaw, true);
+        // Reuse the fresh observation obtained under the lifecycle authority.
+        $bmFastStatus = bm_receive_status();
 
         if (
             is_array($bmFastStatus) &&
@@ -1776,21 +1722,9 @@ if ($action === 'connect' && $mode === 'BM') {
             !empty($bmFastStatus['active']) &&
             !empty($bmFastStatus['bmtd_running'])
         ) {
-            acquire_native_lifecycle_lock();
-
-            $bmFastRaw = trim(
-                shell_run(
-                    'sudo ' .
-                    escapeshellarg($bmFastHelper) .
-                    ' tune ' .
-                    escapeshellarg($bmFastTarget)
-                )
-            );
-
-            $bmFastResult = json_decode($bmFastRaw, true);
+            $bmFastResult = bm_receive_tune($bmFastTarget);
 
             if (
-                !is_array($bmFastResult) ||
                 empty($bmFastResult['ok']) ||
                 empty($bmFastResult['active']) ||
                 empty($bmFastResult['bmtd_running'])
@@ -1800,9 +1734,7 @@ if ($action === 'connect' && $mode === 'BM') {
                         'ERROR: BMTD FAST RETUNE FAILED',
                         [
                             'ok' => false,
-                            'bmtd' => is_array($bmFastResult)
-                                ? $bmFastResult
-                                : ['raw_output' => $bmFastRaw],
+                            'bmtd' => $bmFastResult,
                         ]
                     ),
                     500
@@ -1841,10 +1773,6 @@ if ($action === 'connect' && $mode === 'BM') {
             );
         }
     }
-}
-
-if (in_array($action, ['connect', 'disconnect', 'disconnect_all', 'disconnect_dvswitch', 'private_node_lost_cleanup'], true)) {
-    acquire_native_lifecycle_lock();
 }
 
 /*
@@ -1904,10 +1832,6 @@ if ($action === 'connect' && $mode === 'M17') {
             respond(session_payload('ERROR: DIGITAL HANDOFF NODE CONFIGURATION MISSING', ['ok' => false]), 503);
         }
         $_SESSION['private_node_grace_until'] = microtime(true) + 30.0;
-
-        if ($ipsc3WasRunning) {
-            stop_ipsc3_and_verify();
-        }
 
         // IPSC3 stop already disconnects the configured private node. For every other family use
         // the proven targeted Disconnect-DVSwitch teardown. Do not issue a
@@ -2196,11 +2120,6 @@ if ($action === 'disconnect') {
         $bmStop = bm_receive_stop();
         pause_seconds(0.5);
 
-        if (empty($bmStop['ok'])) {
-            $_SESSION['last_status'] = 'ERROR: FAILED TO STOP BM RECEIVE';
-            respond(session_payload($_SESSION['last_status'], ['bm_receive' => $bmStop]), 500);
-        }
-
         clear_runtime_targets();
         sync_last_direct_target_from_tracking($hasRealDvSwitchNode ? $dvSwitchNode : null);
         $_SESSION['last_status'] = 'DISCONNECTED: BM';
@@ -2218,11 +2137,6 @@ if ($action === 'disconnect') {
     if (!empty($tgifStatus['active'])) {
         $tgifStop = tgifd_stop();
         pause_seconds(0.5);
-
-        if (empty($tgifStop['ok'])) {
-            $_SESSION['last_status'] = 'ERROR: FAILED TO STOP TGIFD';
-            respond(session_payload($_SESSION['last_status'], ['tgifd' => $tgifStop]), 500);
-        }
 
         clear_runtime_targets();
         sync_last_direct_target_from_tracking($hasRealDvSwitchNode ? $dvSwitchNode : null);
@@ -2335,14 +2249,6 @@ if ($action === 'disconnect_dvswitch') {
 }
 
 if ($action === 'private_node_lost_cleanup') {
-    // A delayed browser cleanup from a previous mode must not tear down a
-    // newly completed transition. This is a guard, NOT a connection delay.
-    if (microtime(true) < (float) ($_SESSION['private_node_grace_until'] ?? 0)) {
-        respond(session_payload((string) ($_SESSION['last_status'] ?? 'IDLE - NO CONNECTIONS'), [
-            'private_node_loss_cleaned' => false,
-            'private_node_cleanup_deferred' => true,
-        ]));
-    }
     if ($hasRealMyNode && $hasRealDvSwitchNode) {
         disconnect_only_dvswitch_link($myNode, $dvSwitchNode);
     } else {
@@ -2367,15 +2273,6 @@ if ($action === 'disconnect_selected') {
     }
 
     ensure_allstar_tracking_structures();
-
-    if ($hasRealDvSwitchNode && $selectedNode === $dvSwitchNode) {
-        untrack_allstar_link($selectedNode);
-        disconnect_selected_dvswitch_link($myNode, $dvSwitchNode);
-        sync_last_direct_target_from_tracking($dvSwitchNode);
-
-        $_SESSION['last_status'] = 'DISCONNECTED: DVSWITCH LINK ' . $dvSwitchNode;
-        respond(session_payload($_SESSION['last_status']));
-    }
 
     $trackedModes = $_SESSION['allstar_link_modes'];
     $trackedOrder = $_SESSION['allstar_link_order'];
@@ -2522,26 +2419,7 @@ if ($action === 'connect') {
          * same time.
          */
         if (tgifd_is_active()) {
-            $tgifStop = tgifd_stop();
-
-            if (
-                empty($tgifStop['ok']) ||
-                !empty($tgifStop['active'])
-            ) {
-                $_SESSION['last_status'] =
-                    'ERROR: FAILED TO STOP TGIFD FOR BM';
-
-                respond(
-                    session_payload(
-                        $_SESSION['last_status'],
-                        [
-                            'ok' => false,
-                            'tgifd' => $tgifStop,
-                        ]
-                    ),
-                    500
-                );
-            }
+            tgifd_stop();
         }
 
         $bmHelper =
@@ -2660,28 +2538,13 @@ if ($action === 'connect') {
         prepare_cross_family_dvswitch_handoff('YSF', $myNode, $dvSwitchNode);
 
         if (tgifd_is_active()) {
-            $tgifStop = tgifd_stop();
+            tgifd_stop();
             pause_seconds(0.5);
-
-            if (empty($tgifStop['ok'])) {
-                $_SESSION['last_status'] = 'ERROR: FAILED TO STOP TGIFD';
-                respond(session_payload($_SESSION['last_status'], ['tgifd' => $tgifStop]), 500);
-            }
-
-            if ($hasRealDvSwitchNode) {
-                asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-                pause_seconds(0.5);
-            }
 
             clear_runtime_targets();
         } elseif (bm_receive_is_active()) {
-            $bmStop = bm_receive_stop();
+            bm_receive_stop();
             pause_seconds(0.5);
-
-            if (empty($bmStop['ok'])) {
-                $_SESSION['last_status'] = 'ERROR: FAILED TO STOP BM RECEIVE';
-                respond(session_payload($_SESSION['last_status'], ['bm_receive' => $bmStop]), 500);
-            }
 
             clear_runtime_targets();
         } else {
@@ -2764,28 +2627,13 @@ if ($action === 'connect') {
         }
 
         if (tgifd_is_active()) {
-            $tgifStop = tgifd_stop();
+            tgifd_stop();
             pause_seconds(0.5);
-
-            if (empty($tgifStop['ok'])) {
-                $_SESSION['last_status'] = 'ERROR: FAILED TO STOP TGIFD';
-                respond(session_payload($_SESSION['last_status'], ['tgifd' => $tgifStop]), 500);
-            }
-
-            if ($hasRealDvSwitchNode) {
-                asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-                pause_seconds(0.5);
-            }
 
             clear_runtime_targets();
         } elseif (bm_receive_is_active()) {
-            $bmStop = bm_receive_stop();
+            bm_receive_stop();
             pause_seconds(0.5);
-
-            if (empty($bmStop['ok'])) {
-                $_SESSION['last_status'] = 'ERROR: FAILED TO STOP BM RECEIVE';
-                respond(session_payload($_SESSION['last_status'], ['bm_receive' => $bmStop]), 500);
-            }
 
             clear_runtime_targets();
         } else {
@@ -2849,13 +2697,8 @@ if ($action === 'connect') {
         $tgifWasActive = tgifd_is_active();
 
         if (bm_receive_is_active()) {
-            $bmStop = bm_receive_stop();
+            bm_receive_stop();
             pause_seconds(0.5);
-
-            if (empty($bmStop['ok'])) {
-                $_SESSION['last_status'] = 'ERROR: FAILED TO STOP BM RECEIVE';
-                respond(session_payload($_SESSION['last_status'], ['bm_receive' => $bmStop]), 500);
-            }
 
             clear_runtime_targets();
             $tgifWasActive = false;
@@ -2928,15 +2771,6 @@ if (!$hasRealMyNode) {
 $directDisconnectRequested = in_array($mode, ['ASL', 'ECHO'], true);
 $trackedAllstarNode = $directDisconnectRequested ? last_tracked_allstar_node($dvSwitchNode) : '';
 if ($trackedAllstarNode !== '') {
-    if ($hasRealDvSwitchNode && $trackedAllstarNode === $dvSwitchNode) {
-        untrack_allstar_link($trackedAllstarNode);
-        disconnect_selected_dvswitch_link($myNode, $dvSwitchNode);
-        sync_last_direct_target_from_tracking($dvSwitchNode);
-
-        $_SESSION['last_status'] = 'DISCONNECTED: DVSWITCH LINK ' . $dvSwitchNode;
-        respond(session_payload($_SESSION['last_status']));
-    }
-
     $trackedUiMode = last_tracked_allstar_ui_mode($dvSwitchNode);
 
     asterisk_ilink_disconnect($myNode, $trackedAllstarNode);
@@ -2964,26 +2798,13 @@ if (in_array($lastMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true)) {
 
 if ($lastMode === 'BM' || $lastMode === 'TGIF') {
     if ($lastMode === 'BM' && bm_receive_is_active()) {
-        $bmStop = bm_receive_stop();
+        bm_receive_stop();
         pause_seconds(0.5);
 
-        if (empty($bmStop['ok'])) {
-            $_SESSION['last_status'] = 'ERROR: FAILED TO STOP BM RECEIVE';
-            respond(session_payload($_SESSION['last_status'], ['bm_receive' => $bmStop]), 500);
-        }
     } elseif ($lastMode === 'TGIF' && tgifd_is_active()) {
-        $tgifStop = tgifd_stop();
+        tgifd_stop();
         pause_seconds(0.5);
 
-        if (empty($tgifStop['ok'])) {
-            $_SESSION['last_status'] = 'ERROR: FAILED TO STOP TGIFD';
-            respond(session_payload($_SESSION['last_status'], ['tgifd' => $tgifStop]), 500);
-        }
-
-        if ($dvswitchAutoloaded && $hasRealDvSwitchNode) {
-            asterisk_ilink_disconnect($myNode, $dvSwitchNode);
-            pause_seconds(0.5);
-        }
     } else {
         dvswitch_tune('disconnect');
         pause_seconds(1.0);

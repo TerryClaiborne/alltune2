@@ -24,7 +24,7 @@ Do not change a working `/opt/MMDVM_Bridge/MMDVM_Bridge.ini` `[General] Id` just
 
 ## Install
 
-For a new installation:
+For a new installation, disconnect the DVSwitch private link and confirm normal audio recovery before running setup. Do not interrupt unrelated AllStar or EchoLink connections.
 
 ```bash
 cd /var/www/html
@@ -38,17 +38,6 @@ The installer detects architecture and selects the matching bundled BMTD/TGIFD/M
 After setup, review and edit the live configuration files listed below before connecting.
 
 ## Update
-
-For an ordinary application-code update:
-
-```bash
-cd /var/www/html/alltune2
-sudo git pull origin main
-```
-
-If the update includes backend binaries, helpers, installer changes, Apache rules, permissions, or sudoers, run setup afterward:
-
-**Update preservation:** A normal update must preserve `config.ini`, the live backend `.ini` files, private credentials, custom audio/AGC values, and `data/favorites.txt`. Setup may migrate supported older backend config schemas, but it must not reset private values or personal Favorites.
 
 ```bash
 cd /var/www/html/alltune2
@@ -432,6 +421,8 @@ Disable login when appropriate for a controlled private network:
 sudo /var/www/html/alltune2/setup_alltune2.sh --disable-auth
 ```
 
+Run normal setup before using either authentication command. The password utility is internal to setup; use the two documented commands above. Cancelling password setup or entering mismatched passwords makes no configuration changes. Passwords must be nonempty and at most 72 bytes. Disabling login preserves the existing password hash and administrator name.
+
 Normal setup and update leave existing authentication settings unchanged. The installer also applies Apache protections that block direct browser access to config, log, helper, and data files while allowing the public dashboard and API.
 
 ## Using AllTune2
@@ -489,7 +480,7 @@ Your personal list is stored at `/var/www/html/alltune2/data/favorites.txt`. A n
 | **YSF / D-Star / P25 / NXDN audio problem** | Check the existing DVSwitch / Analog_Bridge / MMDVM_Bridge path for that legacy mode. |
 | **Login not working** | Review the auth lines in `config.ini` and use `--set-admin-password`. Do not hand-edit the hash. |
 | **HTTPS certificate warning** | Confirm the browser hostname matches the certificate and that ports 80/443 reach the node rather than the router. |
-| **After an update** | Check the release notes. Rerun `sudo ./setup_alltune2.sh` if helpers, binaries, permissions, or Apache rules changed. |
+| **After an update** | Follow the Update instructions above, including running setup. |
 
 ### Keep your local data private
 
@@ -508,11 +499,11 @@ Do not change these underlying files unless required for your already-working DV
 
 **Release history and upgrade-specific notes are documented with each [GitHub release](https://github.com/TerryClaiborne/alltune2/releases).**
 
-**Contact:** [kc3kmv@yahoo.com](mailto:kc3kmv@yahoo.com)
+**Support:** [GitHub issues](https://github.com/TerryClaiborne/alltune2/issues). Do not include private configuration or credentials in issue reports.
 
 ## Uninstall
 
-Complete terminal-based uninstall instructions are provided in:
+Use the uninstall guide included with your installed copy of AllTune2:
 
 ```text
 /var/www/html/alltune2/alltune2uninstallhowto.txt

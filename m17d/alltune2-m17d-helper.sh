@@ -23,6 +23,8 @@ HOSTS_URL=https://m17-project.github.io/hostfiles/M17Hosts.json
 # M17D-HELPER-CONFIG-DRIVEN-20261125
 M17D_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 M17D_CONFIG="$M17D_ROOT/config/m17d.ini"
+source "$M17D_ROOT/../bin/alltune2-private-link.sh" || exit 1
+source "$M17D_ROOT/../bin/alltune2-m17-recovery.sh" || exit 1
 
 m17_ini_value(){
   /usr/bin/python3 - "$M17D_CONFIG" "$1" "$2" <<'M17_HELPER_INI_PY'
@@ -185,6 +187,20 @@ if not isinstance(port, int) or not 1 <= port <= 65535:
 print("\t".join((f"{designator} {module}", str(host), str(port), module)))
 M17_RESOLVE_PY
 }
+# The readiness certificate must identify the actual USRP socket owner.
+# This works for both executable names, including AMD64 m17amd64.
+port_owner(){
+  local sockets
+  sockets=$(/usr/bin/timeout 2 /usr/bin/ss -uanpH) || return 1
+  /usr/bin/awk -v port="$USRP_LISTEN_PORT" '$4 ~ (":" port "$")' <<< "$sockets"
+}
+port_owned_by(){
+  local owner rest
+  owner=$(port_owner) || return 1
+  [[ "$owner" == *"$1"* && "$owner" != *$'\n'* && "$owner" == *pid=* ]] || return 1
+  rest=${owner#*pid=}
+  [[ "$rest" != *pid=* ]]
+}
 ready(){
   [[ -r "$READY_FILE" ]] || return 1
   local pid path
@@ -193,13 +209,15 @@ ready(){
   [[ -r "/proc/$pid/exe" ]] || return 1
   path=$(/usr/bin/readlink -f "/proc/$pid/exe") || return 1
   [[ "$path" == "$BINARY" ]] || return 1
-  /usr/bin/kill -0 "$pid" 2>/dev/null
+  /usr/bin/kill -0 "$pid" 2>/dev/null && port_owned_by "pid=$pid,"
 }
 
 json() {
   local ok="$1" action="$2" message="$3" active="$4" target="${5:-}"
   local running_state="${6:-false}" ready_state="${7:-false}" recovered_state="${8:-false}"
-  /usr/bin/python3 - "$ok" "$action" "$message" "$active" "$target" "$running_state" "$ready_state" "$recovered_state" <<'M17_JSON_PY'
+  local pending=false
+  if [[ "$running_state" == false ]] && m17_recovery_exists; then pending=true; fi
+  /usr/bin/python3 - "$ok" "$action" "$message" "$active" "$target" "$running_state" "$ready_state" "$recovered_state" "$pending" <<'M17_JSON_PY'
 import json
 import sys
 
@@ -212,6 +230,7 @@ print(json.dumps(dict(
     running=sys.argv[6] == 'true',
     ready=sys.argv[7] == 'true',
     audio_recovered=sys.argv[8] == 'true',
+    recovery_pending=sys.argv[9] == 'true',
 )))
 M17_JSON_PY
 }
@@ -232,10 +251,9 @@ binary_running(){
 }
 running(){ service_present || binary_running; }
 analog_recovered(){
-  ! running && /usr/bin/systemctl is-active --quiet "$ANALOG_BRIDGE_SERVICE" &&     /usr/bin/ss -lunpH | /usr/bin/grep -E ":${USRP_LISTEN_PORT}[[:space:]]" | /usr/bin/grep -q Analog_Bridge
+  ! running && /usr/bin/systemctl is-active --quiet "$ANALOG_BRIDGE_SERVICE" && port_owned_by '"Analog_Bridge"'
 }
 
-port_m17(){ /usr/bin/ss -uanpH | /usr/bin/grep -E ":${USRP_LISTEN_PORT}[[:space:]]" | /usr/bin/grep -E 'm17d-multi|m17d' >/dev/null || return 1; }
 linked(){
   # Transceive links are visible in `rpt nodes`.
   if "$ASTERISK_BIN" -rx "rpt nodes $M17_NODE" 2>/dev/null \
@@ -249,17 +267,44 @@ linked(){
     | /usr/bin/grep -E 'Nodes currently connected to us' \
     | /usr/bin/grep -Eq "(^|[^0-9])${M17_PRIVATE}([^0-9]|$)"
 }
+# Stop and retune share the same verified shutdown contract. The runner
+# alone restores the audio path; the helper never starts/restarts the bridge.
+private_link_absent(){
+  [[ "$(private_link_state "$ASTERISK_BIN" "$M17_NODE" "$M17_PRIVATE")" == absent ]]
+}
+stop_session(){
+  if running; then
+    /usr/bin/systemctl stop "$UNIT" >/dev/null 2>&1 || return 1
+  fi
+  for _ in {1..40}; do
+    running || break
+    /usr/bin/sleep 0.25
+  done
+  running && return 1
+  # systemctl stop is synchronous with ordinary runner cleanup. No duplicate
+  # repair operation here, including when an unrelated native owner is active.
+  # A failed/killed runner may leave an obligation. Only clear it when
+  # the original configuration, verified idle path and launcher lock agree.
+  (
+    exec 8>/run/lock/alltune2-m17d.lock
+    flock -n 8 || exit 1
+    analog_recovered && private_link_absent || exit 1
+    if m17_recovery_exists; then m17_recovery_finish "$M17D_CONFIG" || exit 1; fi
+  )
+}
 case "${1:-}" in
  status)
    target="$(current_target)"
 
-   if active && port_m17 && linked && ready; then
+   if active && ready && linked; then
      json true status 'M17D active.' true "$target" true true false
    elif running; then
      json true status 'M17D running but not ready.' false "" true false false
    else
      # Status must never mutate lifecycle state.
-     if analog_recovered; then
+     if m17_recovery_exists; then
+       json true status "M17D recovery pending; explicit disconnect verification required." false "" false false false
+     elif analog_recovered; then
        json true status 'M17D inactive; audio path recovered.' false "" false false true
      else
        json true status 'M17D inactive; audio path recovery not verified.' false "" false false false
@@ -324,7 +369,7 @@ case "${1:-}" in
    if running; then
      current="$(current_target)"
 
-     if ! active || ! port_m17 || ! linked || ! ready; then
+     if ! active || ! ready || ! linked; then
        json false "$1" 'M17D exists but is not ready; stop/recover before retrying.' false "" true false false
        exit 0
      fi
@@ -334,27 +379,9 @@ case "${1:-}" in
        exit 0
      fi
 
-     /usr/bin/systemctl stop "$UNIT" >/dev/null 2>&1 || {
-       json false "$1" 'Unable to stop current M17 session for retune.' true "$current" true true false
-       exit 0
-     }
-
-     recovered=false
-
-     for _ in {1..80}; do
-       if /usr/bin/systemctl is-active --quiet "$ANALOG_BRIDGE_SERVICE"; then
-         if /usr/bin/ss -lunpH | /usr/bin/grep -E ":${USRP_LISTEN_PORT}[[:space:]]" | /usr/bin/grep -q Analog_Bridge; then
-           if ! linked; then
-             recovered=true
-             break
-           fi
-         fi
-       fi
-       /usr/bin/sleep 0.25
-     done
-
-     if [[ "$recovered" != true ]]; then
-       json false "$1" 'M17 retune recovery not verified; new target not started.' false "" false false false
+     if ! stop_session; then
+       running_state=false; if running; then running_state=true; fi
+       json false "$1" 'M17 retune recovery not verified; new target not started.' false "" "$running_state" false false
        exit 0
      fi
 
@@ -362,6 +389,10 @@ case "${1:-}" in
    fi
    # The guarded wrapper independently rejects active links, running backends and incorrect port ownership.
    # Reject a stale certificate before starting the new service.
+   if m17_recovery_exists; then
+     json false "$1" "M17D recovery pending; new session not started." false ""
+     exit 0
+   fi
    /usr/bin/rm -f "$READY_FILE"
    /usr/bin/systemctl reset-failed "$UNIT" >/dev/null 2>&1 || true
    if ! /usr/bin/systemd-run --quiet --collect --unit=alltune2-m17d \
@@ -370,7 +401,7 @@ case "${1:-}" in
      json false "$1" 'Unable to start M17D service.' false; exit 0
    fi
    for _ in {1..60}; do
-     if active && port_m17 && linked && ready; then
+     if active && ready && linked; then
        # Real reflector ACK, USRP ownership and private link are verified above.
        write_state true "$target" "$host" "$port" "$module"
        json true "$1" 'M17 reflector acknowledged; audio path verified.' true "$target" true true false
@@ -380,39 +411,24 @@ case "${1:-}" in
      /usr/bin/sleep 0.2
    done
    # On failure stop service and let its EXIT trap restore normal audio.
-   /usr/bin/systemctl stop "$UNIT" >/dev/null 2>&1 || true
-   json false "$1" "M17D failed to become ready; verify system journal and Analog_Bridge port $USRP_LISTEN_PORT." false "" false false false
+   if stop_session; then
+     json false "$1" "M17D failed to become ready; audio path recovered." false "" false false true
+   else
+     running_state=false; if running; then running_state=true; fi
+     json false "$1" "M17D failed to become ready; recovery unverified. Inspect system journal." false "" "$running_state" false false
+   fi
    ;;
  stop)
-   if running; then
-     /usr/bin/systemctl stop "$UNIT" >/dev/null 2>&1 || { json false stop 'M17 service stop failed.' false "" true false false; exit 0; }
+   if stop_session; then
+     /usr/bin/rm -f "$READY_FILE"
+     old_target="$(current_target)"
+     write_state false "$old_target" "" "" ""
+     json true stop "M17 disconnected; Analog_Bridge owns UDP $USRP_LISTEN_PORT." false "" false false true
+   else
+     running_state=false
+     if running; then running_state=true; fi
+     json false stop "M17 shutdown or audio recovery not verified; inspect journal and private link." false "" "$running_state" false false
    fi
-   for _ in {1..40}; do
-     running || break
-     /usr/bin/sleep 0.25
-   done
-   if running; then
-     json false stop 'M17 process/service is still present after stop.' false "" true false false
-     exit 0
-   fi
-
-   # If the M17 EXIT trap did not restore the configured USRP port, repair the normal audio path
-   # only after proving the M17 process/service is gone.
-   if ! /usr/bin/ss -lunpH | /usr/bin/grep -E ":${USRP_LISTEN_PORT}[[:space:]]" | /usr/bin/grep -q Analog_Bridge; then
-     /usr/bin/systemctl restart "$ANALOG_BRIDGE_SERVICE" >/dev/null 2>&1 || true
-   fi
-
-   for _ in {1..80}; do
-     if analog_recovered && ! linked; then
-       /usr/bin/rm -f "$READY_FILE"
-       old_target="$(current_target)"
-       write_state false "$old_target" "" "" ""
-       json true stop "M17 disconnected; Analog_Bridge owns UDP $USRP_LISTEN_PORT." false "" false false true
-       exit 0
-     fi
-     /usr/bin/sleep 0.25
-   done
-   json false stop "Audio recovery not verified. Inspect Analog_Bridge and private node $M17_PRIVATE before retrying." false "" false false false
    ;;
  *) json false "${1:-invalid}" 'Usage: status|start|tune|stop.' false ;;
 esac

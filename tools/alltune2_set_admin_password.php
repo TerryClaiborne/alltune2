@@ -2,95 +2,74 @@
 <?php
 declare(strict_types=1);
 
-$configPath = dirname(__DIR__) . '/config.ini';
-
-if (PHP_SAPI !== 'cli') {
-    fwrite(STDERR, "This tool must be run from the command line.\n");
+// Single auth configuration writer. Public entrypoint is setup_alltune2.sh,
+// which holds the maintenance lock. No plaintext in argv or persistent files.
+if (PHP_SAPI !== 'cli') { http_response_code(403); exit(1); }
+if ($argc === 1) {
+    fwrite(STDERR, "Use sudo /var/www/html/alltune2/setup_alltune2.sh --set-admin-password (or --disable-auth).\n");
     exit(1);
 }
-
-if (!is_file($configPath)) {
-    fwrite(STDERR, "Missing config.ini at {$configPath}\n");
+function authFail(): never {
+    fwrite(STDERR, "Authentication configuration update failed; review config.ini and permissions.\n");
     exit(1);
 }
-
-function promptHidden(string $message): string
-{
-    fwrite(STDOUT, $message);
-    system('stty -echo');
-    $value = rtrim((string) fgets(STDIN), "\r\n");
-    system('stty echo');
-    fwrite(STDOUT, "\n");
-    return $value;
+$action = $argv[1] ?? '';
+if ($argc !== 2 || !in_array($action, ['defaults', 'set', 'disable'], true)
+    || !function_exists('posix_geteuid') || posix_geteuid() !== 0) { authFail(); }
+$path = dirname(__DIR__) . '/config.ini';
+if (!is_file($path) || is_link($path)) { authFail(); }
+$original = @file_get_contents($path);
+if ($original === false || str_contains($original, "\0")) { authFail(); }
+$before = @parse_ini_string($original, false, INI_SCANNER_RAW);
+if ($before === false) { authFail(); }
+$defaults = ['ALLTUNE2_AUTH_ENABLED' => '0', 'ALLTUNE2_ADMIN_USER' => '"admin"', 'ALLTUNE2_ADMIN_PASSWORD_HASH' => '""'];
+$updates = [];
+foreach ($defaults as $key => $value) {
+    $pattern = '/^[ \t]*' . preg_quote($key, '/') . '[ \t]*=[^\r\n]*/m';
+    $count = preg_match_all($pattern, $original);
+    if ($count === false || $count > 1 || ($count === 0 && array_key_exists($key, $before))) { authFail(); }
+    if ($count === 0) { $updates[$key] = $value; }
 }
-
-function setConfigKey(string $text, string $key, string $value): string
-{
-    $lines = preg_split('/\R/', $text) ?: [];
-    $found = false;
-    $out = [];
-
-    foreach ($lines as $line) {
-        if (preg_match('/^\s*' . preg_quote($key, '/') . '\s*=/', $line)) {
-            $out[] = $key . '=' . $value;
-            $found = true;
-        } else {
-            $out[] = $line;
-        }
-    }
-
-    if (!$found) {
-        $out[] = $key . '=' . $value;
-    }
-
-    return rtrim(implode("\n", $out)) . "\n";
+if ($action === 'set') {
+    $password = stream_get_contents(STDIN, 73);
+    if ($password === false || $password === '' || strlen($password) > 72 || str_contains($password, "\0")) { authFail(); }
+    try { $hash = password_hash($password, PASSWORD_DEFAULT); } catch (Throwable $e) { authFail(); }
+    unset($password);
+    if (!is_string($hash) || $hash === '') { authFail(); }
+    $updates['ALLTUNE2_ADMIN_PASSWORD_HASH'] = '"' . $hash . '"';
+    $updates['ALLTUNE2_AUTH_ENABLED'] = '1';
+} elseif ($action === 'disable') {
+    // Do not reset a customized administrator name or existing hash.
+    $updates['ALLTUNE2_AUTH_ENABLED'] = '0';
 }
-
-echo "AllTune2 Web Login Setup\n";
-echo "========================\n\n";
-echo "AllTune2 uses one administrator login.\n";
-echo "Press Enter with no password to disable web login but keep the saved hash.\n";
-echo "Enter a password to enable or change web login.\n\n";
-
-$text = file_get_contents($configPath);
-if ($text === false) {
-    fwrite(STDERR, "Unable to read config.ini\n");
-    exit(1);
+$text = $original;
+$newline = str_contains($text, "\r\n") ? "\r\n" : "\n";
+foreach ($updates as $key => $value) {
+    $pattern = '/^[ \t]*' . preg_quote($key, '/') . '[ \t]*=[^\r\n]*/m';
+    $text = preg_replace_callback($pattern, static fn() => $key . '=' . $value, $text, -1, $count);
+    if ($text === null) { authFail(); }
+    if ($count === 0) { $text .= ($text !== '' && !str_ends_with($text, "\n") ? $newline : '') . $key . '=' . $value . $newline; }
 }
-
-$password = promptHidden("Admin password: ");
-
-// Always keep the single internal admin username.
-$text = setConfigKey($text, 'ALLTUNE2_ADMIN_USER', '"admin"');
-
-if ($password === '') {
-    $text = setConfigKey($text, 'ALLTUNE2_AUTH_ENABLED', '0');
-
-    if (file_put_contents($configPath, $text, LOCK_EX) === false) {
-        fwrite(STDERR, "Unable to update config.ini\n");
-        exit(1);
-    }
-
-    echo "\nWeb login disabled. Existing password hash was kept.\n";
-    exit(0);
+$after = @parse_ini_string($text, false, INI_SCANNER_RAW);
+if ($after === false) { authFail(); }
+$expected = $before;
+foreach ($updates as $key => $value) { $expected[$key] = trim($value, '"'); }
+ksort($expected); ksort($after);
+if ($expected !== $after) { authFail(); }
+if ($text === $original) { exit(0); }
+// Atomic same-directory replacement, with final private mode before publication.
+$dir = dirname($path);
+$tmp = @tempnam($dir, '.auth-config-');
+if ($tmp === false) { authFail(); }
+try {
+    if (dirname($tmp) !== $dir || !@chmod($tmp, 0600) || !@chown($tmp, 'root') || !@chgrp($tmp, 'www-data')) { throw new RuntimeException(); }
+    $out = @fopen($tmp, 'wb');
+    if ($out === false) { throw new RuntimeException(); }
+    try {
+        if (@fwrite($out, $text) !== strlen($text) || !@fflush($out) || !@fsync($out)) { throw new RuntimeException(); }
+    } finally { fclose($out); }
+    if (!@chmod($tmp, 0640) || is_link($path) || @file_get_contents($path) !== $original || !@rename($tmp, $path)) { throw new RuntimeException(); }
+} catch (Throwable $e) {
+    @unlink($tmp);
+    authFail();
 }
-
-$confirm = promptHidden("Confirm admin password: ");
-
-if (!hash_equals($password, $confirm)) {
-    fwrite(STDERR, "\nPasswords did not match. No changes made.\n");
-    exit(1);
-}
-
-$hash = password_hash($password, PASSWORD_DEFAULT);
-
-$text = setConfigKey($text, 'ALLTUNE2_AUTH_ENABLED', '1');
-$text = setConfigKey($text, 'ALLTUNE2_ADMIN_PASSWORD_HASH', '"' . $hash . '"');
-
-if (file_put_contents($configPath, $text, LOCK_EX) === false) {
-    fwrite(STDERR, "Unable to update config.ini\n");
-    exit(1);
-}
-
-echo "\nWeb login enabled for the single admin account.\n";
-echo "The password hash was saved to config.ini. The plain password was not stored.\n";

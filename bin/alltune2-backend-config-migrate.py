@@ -1,40 +1,40 @@
 #!/usr/bin/env python3
 from pathlib import Path
-import configparser, os, shutil, stat, sys, tempfile
+import configparser, os, re, stat, sys, tempfile
 
 # Line-preserving INI migration for AllTune2 backend configs.
 # Usage: config_migrate.py LIVE EXAMPLE KIND
 # KIND: bmtd|tgifd|ipsc3d|m17d
 
 check_only = len(sys.argv)>1 and sys.argv[1]=='--check'
+if len(sys.argv) != (5 if check_only else 4): raise SystemExit('Usage: migrator [--check] LIVE EXAMPLE KIND')
 offset = 1 if check_only else 0
 live=Path(sys.argv[1+offset]); example=Path(sys.argv[2+offset]); kind=sys.argv[3+offset].lower()
 if kind not in {'bmtd','tgifd','ipsc3d','m17d'}: raise SystemExit('invalid kind')
-if not live.is_file() or not example.is_file(): raise SystemExit('missing config or example')
+if live.is_symlink() or not live.is_file() or not example.is_file(): raise SystemExit('missing config or example')
 
 old=live.read_text()
 ex=example.read_text()
 
 def parse(text):
-    c=configparser.ConfigParser(interpolation=None, strict=True)
-    c.optionxform=str.lower
+    c=configparser.ConfigParser(interpolation=None, strict=True, delimiters=('=',), empty_lines_in_values=False)
+    c.optionxform=str
+    # Backend C++ readers support single-line key=value and exact lowercase names.
+    # Reject ambiguous syntax rather than silently converting private settings.
+    for raw in text.splitlines():
+        line=raw.strip()
+        if not line or line.startswith(('#',';')): continue
+        if re.fullmatch(r'\[[a-z0-9_]+\]',line) and line!='[DEFAULT]': continue
+        if re.fullmatch(r'[a-z0-9_]+\s*=.*',line): continue
+        raise SystemExit('Unsupported backend INI syntax; private content suppressed.')
     try:
         c.read_string(text)
     except configparser.Error:
         raise SystemExit("Invalid INI syntax or duplicate section/key; private content suppressed.") from None
+    if c.defaults() or any("\n" in val for sec in c.sections() for _,val in c.items(sec,raw=True)):
+        raise SystemExit("Unsupported inherited or multiline INI values; private content suppressed.")
     return c
 oldcfg=parse(old); excfg=parse(ex)
-
-# Capture legacy M17 values before obsolete sections are removed.
-legacy={}
-if kind=='m17d':
-    mapping={
-        'usrp_host':('usrp','host'), 'usrp_listen_port':('usrp','listen_port'),
-        'usrp_send_port':('usrp','send_port'), 'rx_gain':('audio','rx_gain'),
-        'tx_gain':('audio','tx_gain'), 'agc_enabled':('audio','agc_enabled'),
-    }
-    for nk,(sec,key) in mapping.items():
-        if oldcfg.has_option(sec,key): legacy[nk]=oldcfg.get(sec,key,raw=True).strip()
 
 lines=old.splitlines()
 
@@ -92,19 +92,31 @@ def set_if_missing(section,key,value):
     while pos>a+1 and pos-1<len(lines) and not lines[pos-1].strip(): pos-=1
     lines.insert(pos,entry)
 
-# Remove known implementation-era user-facing sections.
+# Migrate recognized aliases before inserting defaults. Canonical values win.
+# Unknown legacy settings remain intact: their purpose cannot be inferred from a name.
 if kind in {'bmtd','tgifd','ipsc3d'}:
-    remove_section('tlv'); remove_section('mmdvm')
-if kind=='m17d':
-    for sec in ('usrp','audio','runtime'): remove_section(sec)
-    remove_key('private_node','analog_bridge_service')
-for k in ('asterisk_bin',): remove_key('private_node',k)
+    aliases=[('tlv',key,'control',key) for key in ('rx_port','timeout_ms','tx_host','tx_port')]
+    if kind!='bmtd': aliases.append(('tlv','inbound_slot','control','inbound_slot'))
+else:
+    aliases=[('usrp','host','native_audio','usrp_host'),
+             ('usrp','listen_port','native_audio','usrp_listen_port'),
+             ('usrp','send_port','native_audio','usrp_send_port')]
+    aliases += [('audio',key,'native_audio',key) for key in ('rx_gain','tx_gain','agc_enabled')]
+for source,key,target,newkey in aliases:
+    if oldcfg.has_option(source,key):
+        set_if_missing(target,newkey,oldcfg.get(source,key,raw=True))
+        remove_key(source,key)
+for source in {a[0] for a in aliases}:
+    # Remove an empty migrated section only; never delete an unknown option.
+    cfg=current_values()
+    if oldcfg.has_section(source) and cfg.has_section(source) and not list(cfg[source]):
+        remove_section(source)
 
-# Ensure every example key exists. Existing user values always win.
+# Keep supported advanced settings (runtime.ready_file, private_node service/bin)
+# and unknown keys. Do not silently reset custom paths, credentials or gains.
 for sec in excfg.sections():
     for key,val in excfg.items(sec,raw=True):
-        chosen=legacy.get(key,val) if kind=='m17d' and sec.lower()=='native_audio' else val
-        set_if_missing(sec,key,chosen)
+        set_if_missing(sec,key,val)
 
 def canonical_section_order(lines, example_cfg):
     preamble = []
@@ -166,6 +178,9 @@ def canonical_section_order(lines, example_cfg):
     return out
 
 
+if lines == old.splitlines():
+    print("UNCHANGED")
+    raise SystemExit(0)
 lines = canonical_section_order(lines, excfg)
 
 new='\n'.join(lines).rstrip()+'\n'

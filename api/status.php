@@ -6,7 +6,11 @@ require_once dirname(__DIR__) . '/app/Support/AppSession.php';
 
 require_once dirname(__DIR__) . '/app/Support/Config.php';
 require_once dirname(__DIR__) . '/app/Support/StatusHelperCache.php';
+require_once dirname(__DIR__) . '/app/Support/FavoritesStore.php';
 
+require_once dirname(__DIR__) . '/app/Support/LifecycleAuthority.php';
+
+use App\Support\LifecycleAuthority;
 use App\Support\Config;
 use App\Support\StatusHelperCache;
 
@@ -40,12 +44,6 @@ function shell_run(string $command): string
 {
     $output = shell_exec($command . ' 2>&1');
     return is_string($output) ? trim($output) : '';
-}
-
-function asterisk_cli(string $command): string
-{
-    $full = 'sudo /usr/sbin/asterisk -rx ' . escapeshellarg($command);
-    return shell_run($full);
 }
 
 function normalize_mode(?string $mode): string
@@ -222,49 +220,17 @@ function external_dvswitch_runtime_status(): array
 
 function load_favorites_file(string $path): array
 {
-    if (!is_file($path)) {
+    try {
+        $favorites = (new \App\Support\FavoritesStore($path))->read();
+    } catch (\RuntimeException $error) {
         return [];
     }
-
-    $lines = file($path, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-
-    if (!is_array($lines)) {
-        return [];
+    foreach ($favorites as &$favorite) {
+        $favorite['tg'] = $favorite['target'];
+        $favorite['description'] = $favorite['description'] !== '' ? $favorite['description'] : '-';
+        $favorite['desc'] = $favorite['description'];
     }
-
-    $favorites = [];
-
-    foreach ($lines as $index => $line) {
-        $parts = explode('|', $line);
-
-        $target = trim((string) ($parts[0] ?? ''));
-        $name = trim((string) ($parts[1] ?? ''));
-        $description = trim((string) ($parts[2] ?? '-'));
-        $mode = normalize_mode((string) ($parts[3] ?? 'BM'));
-        $ipsc3Slot = $mode === 'IPSC3' && in_array((string) ($parts[4] ?? ''), ['1', '2'], true)
-            ? (string) $parts[4]
-            : ($mode === 'IPSC3' ? '1' : '');
-        $ipsc3Server = $mode === 'IPSC3' && in_array((string) ($parts[5] ?? ''), ['us', 'vk', 'freedmr_uk', 'uk', 'nz'], true)
-            ? (string) $parts[5]
-            : ($mode === 'IPSC3' ? 'us' : '');
-
-        if ($target === '') {
-            continue;
-        }
-
-        $favorites[] = [
-            'id' => (string) $index,
-            'target' => $target,
-            'tg' => $target,
-            'name' => $name,
-            'description' => $description !== '' ? $description : '-',
-            'desc' => $description !== '' ? $description : '-',
-            'mode' => $mode,
-            'ipsc3_slot' => $ipsc3Slot,
-            'ipsc3_server' => $ipsc3Server,
-        ];
-    }
-
+    unset($favorite);
     return $favorites;
 }
 
@@ -381,48 +347,54 @@ function ami_connect_socket(array $cfg)
     return $fp;
 }
 
-function ami_get_response($fp, string $actionId): array|string
+// AMI messages are blank-line-delimited frames. Only a complete successful
+// frame for this action may authorize an observation of live links.
+function ami_get_response($fp, string $actionId): ?array
 {
-    $ignore = ['Privilege: Command', 'Command output follows'];
-    $response = [];
-    $start = time();
+    $frame = [];
+    $deadline = hrtime(true) + 20_000_000_000;
 
-    while (time() - $start < 20) {
+    while (($remaining = $deadline - hrtime(true)) > 0) {
+        // Retain the original 5s read timeout, bounded by the 20s response budget.
+        $micros = min(5_000_000, max(1, intdiv($remaining, 1000)));
+        stream_set_timeout($fp, intdiv($micros, 1_000_000), $micros % 1_000_000);
         $line = fgets($fp);
-        if ($line === false) {
-            return $response;
+        if ($line === false || !str_ends_with($line, "\n")) {
+            return null;
         }
-
-        $line = trim($line);
-        if ($line === '') {
-            continue;
-        }
-
-        if (strpos($line, 'Response: ') === 0) {
-            $response[] = $line;
-            continue;
-        }
-
-        if ($line === 'ActionID: ' . $actionId) {
-            $response[] = $line;
-
-            while (time() - $start < 20) {
-                $next = fgets($fp);
-                if ($next === false || $next === "\r\n" || $next === "\n") {
-                    return $response;
-                }
-
-                $next = trim($next);
-                if ($next === '' || in_array($next, $ignore, true)) {
-                    continue;
-                }
-
-                $response[] = $next;
+        if ($line !== "\r\n" && $line !== "\n") {
+            $line = trim($line);
+            if ($frame === [] && str_starts_with($line, 'Asterisk Call Manager/')) {
+                continue;
             }
+            $frame[] = $line;
+            continue;
         }
+
+        $ids = ami_header_values($frame, 'ActionID');
+        $responses = ami_header_values($frame, 'Response');
+        if (in_array($actionId, $ids, true) && $responses !== []) {
+            return $ids === [$actionId] && $responses === ['Success']
+                && ami_header_values($frame, 'Event') === [] ? $frame : null;
+        }
+        // Ignore asynchronous events and replies for other actions, never
+        // carrying headers or data into the next frame.
+        $frame = [];
     }
 
-    return $response;
+    return null;
+}
+
+function ami_header_values(array $frame, string $name): array
+{
+    $values = [];
+    $prefix = $name . ':';
+    foreach ($frame as $line) {
+        if (strncasecmp($line, $prefix, strlen($prefix)) === 0) {
+            $values[] = trim(substr($line, strlen($prefix)));
+        }
+    }
+    return $values;
 }
 
 function ami_login_socket($fp, array $cfg): bool
@@ -434,19 +406,15 @@ function ami_login_socket($fp, array $cfg): bool
         . "EVENTS: 0\r\n"
         . 'ActionID: ' . $actionId . "\r\n\r\n";
 
-    if (@fwrite($fp, $command) === false) {
+    if (@fwrite($fp, $command) !== strlen($command)) {
         return false;
     }
 
     $response = ami_get_response($fp, $actionId);
-    if (!is_array($response) || count($response) < 3) {
-        return false;
-    }
-
-    return strpos((string) ($response[2] ?? ''), 'Authentication accepted') !== false;
+    return $response !== null && ami_header_values($response, 'Message') === ['Authentication accepted'];
 }
 
-function ami_rpt_status($fp, string $node, string $command): array
+function ami_rpt_status($fp, string $node, string $command): ?array
 {
     $actionId = strtolower($command) . '_' . mt_rand();
 
@@ -455,12 +423,20 @@ function ami_rpt_status($fp, string $node, string $command): array
         . 'NODE: ' . $node . "\r\n"
         . 'ActionID: ' . $actionId . "\r\n\r\n";
 
-    if (@fwrite($fp, $payload) === false) {
-        return [];
+    if (@fwrite($fp, $payload) !== strlen($payload)) {
+        return null;
     }
 
     $response = ami_get_response($fp, $actionId);
-    return is_array($response) ? $response : [];
+    if ($response === null || ami_header_values($response, 'Node') !== [$node]) {
+        return null;
+    }
+    // XStat emits LinkedNodes even when there are no links; SawStat may
+    // legitimately contain only the success and node headers.
+    if ($command === 'XStat' && count(ami_header_values($response, 'LinkedNodes')) !== 1) {
+        return null;
+    }
+    return $response;
 }
 
 
@@ -816,7 +792,7 @@ function live_pure_iax_rpt_channels(string $myNode): array
         return [];
     }
 
-    $peerMap = live_iax_channel_peer_map();
+    $peerMap = null;
     $channels = [];
     $output = asterisk_cli_timed('core show channels concise');
 
@@ -848,6 +824,9 @@ function live_pure_iax_rpt_channels(string $myNode): array
         }
 
         $linkMode = str_contains($data, '|X') ? 'transceive' : 'local_monitor';
+        // Peer metadata is only used for qualifying direct IAX client rows.
+        // Keep the live channel scan and activity polling at their original cadence.
+        $peerMap ??= live_iax_channel_peer_map();
         $peer = trim((string) ($peerMap[$channel]['peer'] ?? ''));
         $username = trim((string) ($peerMap[$channel]['username'] ?? ''));
 
@@ -982,7 +961,13 @@ function fetch_live_allstar_links_via_ami(string $myNode): array
         }
 
         $xstat = ami_rpt_status($fp, $myNode, 'XStat');
+        if ($xstat === null) {
+            return ['available' => false, 'links' => []];
+        }
         $sawStat = ami_rpt_status($fp, $myNode, 'SawStat');
+        if ($sawStat === null) {
+            return ['available' => false, 'links' => []];
+        }
 
         return [
             'available' => true,
@@ -1080,116 +1065,6 @@ function build_tracked_allstar_connected_nodes(
 
     return $connectedNodes;
 }
-
-function read_bm_receive_helper_status(): array
-{
-    $script = '/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh';
-
-    $fallback = [
-        'available' => false,
-        'ok' => false,
-        'active' => false,
-        'target' => '',
-        'message' => '',
-        'stfu_running' => false,
-        'mmdvm_bridge' => '',
-        'pid' => '',
-        'version' => '',
-        'raw_output' => '',
-    ];
-
-    if (!is_file($script)) {
-        return $fallback;
-    }
-
-    $command = 'sudo ' . escapeshellarg($script) . ' status';
-    $output = shell_run($command);
-
-    if ($output === '') {
-        return array_merge($fallback, [
-            'available' => true,
-            'message' => 'BM helper returned no output.',
-        ]);
-    }
-
-    $decoded = json_decode($output, true);
-    if (!is_array($decoded)) {
-        return array_merge($fallback, [
-            'available' => true,
-            'message' => 'BM helper returned invalid JSON.',
-            'raw_output' => $output,
-        ]);
-    }
-
-    return [
-        'available' => true,
-        'ok' => !empty($decoded['ok']),
-        'active' => !empty($decoded['active']),
-        'target' => trim((string) ($decoded['target'] ?? '')),
-        'message' => trim((string) ($decoded['message'] ?? '')),
-        'stfu_running' => !empty($decoded['stfu_running']) || !empty($decoded['bmtd_running']),
-        'mmdvm_bridge' => trim((string) ($decoded['mmdvm_bridge'] ?? '')),
-        'pid' => trim((string) ($decoded['pid'] ?? '')),
-        'version' => trim((string) ($decoded['version'] ?? '')),
-        'raw_output' => $output,
-    ];
-}
-
-
-function read_tgifd_helper_status(): array
-{
-    $script = '/var/www/html/alltune2/tgif/alltune2-tgifd-helper.sh';
-
-    $fallback = [
-        'available' => false,
-        'ok' => false,
-        'active' => false,
-        'target' => '',
-        'message' => '',
-        'tgif_running' => false,
-        'mmdvm_bridge' => '',
-        'analog_bridge' => '',
-        'pid' => '',
-        'raw_output' => '',
-    ];
-
-    if (!is_file($script)) {
-        return $fallback;
-    }
-
-    $command = 'sudo ' . escapeshellarg($script) . ' status';
-    $output = shell_run($command);
-
-    if ($output === '') {
-        return array_merge($fallback, [
-            'available' => true,
-            'message' => 'TGIFD helper returned no output.',
-        ]);
-    }
-
-    $decoded = json_decode($output, true);
-    if (!is_array($decoded)) {
-        return array_merge($fallback, [
-            'available' => true,
-            'message' => 'TGIFD helper returned invalid JSON.',
-            'raw_output' => $output,
-        ]);
-    }
-
-    return [
-        'available' => true,
-        'ok' => !empty($decoded['ok']),
-        'active' => !empty($decoded['active']),
-        'target' => trim((string) ($decoded['target'] ?? '')),
-        'message' => trim((string) ($decoded['message'] ?? '')),
-        'tgif_running' => !empty($decoded['tgif_running']),
-        'mmdvm_bridge' => trim((string) ($decoded['mmdvm_bridge'] ?? '')),
-        'analog_bridge' => trim((string) ($decoded['analog_bridge'] ?? '')),
-        'pid' => trim((string) ($decoded['pid'] ?? '')),
-        'raw_output' => $output,
-    ];
-}
-
 
 function session_may_have_bm_runtime(string $selectedMode, string $lastMode, string $dmrNetwork, string $dmrActiveNetwork, string $lastStatus): bool
 {
@@ -1329,6 +1204,8 @@ $helperPreferredKey = !empty($m17PriorityCache['active']) || !empty($m17Priority
 // All session-backed UI state has now been read. Release the lock before
 // Asterisk, AMI, log, Favorites, and any background cache scheduling so
 // connect/disconnect actions are never blocked by a status request.
+$observationGeneration = LifecycleAuthority::observe();
+$privateNodeGraceUntil = (float) ($_SESSION['private_node_grace_until'] ?? 0);
 session_write_close();
 
 // Slow backend helpers are intentionally NOT executed on this request path.
@@ -1359,8 +1236,10 @@ $bmDefaults = [
     'version' => '',
     'raw_output' => '',
 ];
+$bmObservation = StatusHelperCache::observation('bm');
+$bmSnapshot = $bmObservation['data'];
 $bmReceive = session_may_have_bm_runtime($selectedMode, $lastMode, $dmrNetwork, $dmrActiveNetwork, $lastStatus)
-    ? array_replace($bmDefaults, StatusHelperCache::data('bm') ?? [])
+    ? array_replace($bmDefaults, $bmSnapshot ?? [])
     : array_replace($bmDefaults, [
         'available' => false,
         'ok' => false,
@@ -1370,7 +1249,7 @@ $bmReceive = session_may_have_bm_runtime($selectedMode, $lastMode, $dmrNetwork, 
         'stfu_running' => false,
         'bmtd_running' => false,
     ]);
-if (!array_key_exists('stfu_running', StatusHelperCache::data('bm') ?? []) && array_key_exists('bmtd_running', $bmReceive)) {
+if (!array_key_exists('stfu_running', $bmSnapshot ?? []) && array_key_exists('bmtd_running', $bmReceive)) {
     $bmReceive['stfu_running'] = !empty($bmReceive['bmtd_running']);
 }
 
@@ -1393,22 +1272,25 @@ $tgifDefaults = [
     'version' => '',
     'raw_output' => '',
 ];
-$tgifd = array_replace($tgifDefaults, StatusHelperCache::data('tgif') ?? []);
+$tgifObservation = StatusHelperCache::observation('tgif');
+$tgifd = array_replace($tgifDefaults, $tgifObservation['data'] ?? []);
 
 $m17FallbackActive = $managedDvSwitchMode === 'M17' || $lastMode === 'M17';
-$m17Snapshot = StatusHelperCache::data('m17');
+$m17Observation = StatusHelperCache::observation('m17');
+$m17Snapshot = $m17Observation['data'];
 $m17Helper = $m17Snapshot ?? [
     'ok' => $m17FallbackActive,
     'active' => $m17FallbackActive,
     'running' => $m17FallbackActive,
-    'ready' => $m17FallbackActive,
+    'ready' => false,
     'audio_recovered' => false,
     'target' => $m17FallbackActive ? $lastTarget : '',
     'message' => '',
 ];
 
 $ipsc3FallbackActive = $managedDvSwitchMode === 'IPSC3' || $lastMode === 'IPSC3';
-$ipsc3Helper = StatusHelperCache::data('ipsc3') ?? [
+$ipsc3Observation = StatusHelperCache::observation('ipsc3');
+$ipsc3Helper = $ipsc3Observation['data'] ?? [
     'ok' => $ipsc3FallbackActive,
     'active' => $ipsc3FallbackActive,
     'target' => $ipsc3FallbackActive ? ($managedDvSwitchTarget !== '' ? $managedDvSwitchTarget : $lastTarget) : '',
@@ -1455,6 +1337,10 @@ if ($tgifd['active']) {
 
 if (!empty($ipsc3Helper['active'])) {
     $ipsc3Target = trim((string) ($ipsc3Helper['target'] ?? ''));
+    $observedSlot = (string) ($ipsc3Helper['slot'] ?? '');
+    if (($ipsc3Helper['target_verified'] ?? false) === true && in_array($observedSlot, ['1', '2'], true)) {
+        $ipsc3ActiveSlot = $observedSlot;
+    }
 
     $dmrNetwork = 'IPSC3';
     $dmrReady = true;
@@ -1542,7 +1428,11 @@ if ($liveAllstar['available']) {
 
     // Reopen only long enough to persist the three tracking arrays.
     \App\Support\AppSession::start();
-    sync_live_allstar_tracking($allstarConnectedNodes);
+    LifecycleAuthority::withObservation(static function (?string $current) use ($observationGeneration, $allstarConnectedNodes): void {
+        if ($current !== null && $current === $observationGeneration) {
+            sync_live_allstar_tracking($allstarConnectedNodes);
+        }
+    });
     session_write_close();
 } else {
     $allstarConnectedNodes = build_tracked_allstar_connected_nodes(
@@ -1615,7 +1505,7 @@ if ($m17ActiveForPrivateLink) {
 }
 
 $privateNodeLinkLost = $privateNodeLinkChecked
-    && microtime(true) >= (float) ($_SESSION['private_node_grace_until'] ?? 0)
+    && microtime(true) >= $privateNodeGraceUntil
     && !$privateNodeLinked
     && (
         $m17ActiveForPrivateLink
@@ -1684,6 +1574,37 @@ if ($privateNodeLinkLost) {
     $p25State = 'Idle';
     $nxdnState = 'Idle';
     $lastStatus = 'IDLE - NO CONNECTIONS';
+}
+
+// Verified pending-recovery observations override stale session display hints.
+// This is display-only: the explicit action endpoint owns all recovery work.
+$recoveryPending = [];
+foreach ([
+    'BM' => $bmSnapshot,
+    'TGIF' => $tgifd,
+    'IPSC3' => $ipsc3Helper,
+    'M17' => $m17Helper,
+] as $backend => $observation) {
+    if (($observation['ok'] ?? false) === true && ($observation['recovery_pending'] ?? false) === true) {
+        $recoveryPending[] = $backend;
+    }
+}
+if (in_array('BM', $recoveryPending, true)) {
+    $bmActive = false;
+    $bmState = 'Recovery pending';
+}
+if (in_array('TGIF', $recoveryPending, true)) {
+    $tgifActive = false;
+    $tgifState = 'Recovery pending';
+}
+if (in_array('IPSC3', $recoveryPending, true)) {
+    $ipsc3Active = false;
+    $ipsc3State = 'Recovery pending';
+}
+if ($recoveryPending !== []) {
+    $lastStatus = 'ERROR: NATIVE RECOVERY PENDING (' . implode(', ', $recoveryPending) . ')';
+    // Do not invite an automatic browser cleanup retry of a retained marker.
+    $privateNodeLinkLost = false;
 }
 
 $nodeTxOrDvSwitchKeyed = $nodeTxActive || $dvswitchNodeKeyed;
@@ -1775,21 +1696,26 @@ $activity[] = [
 ];
 
 // Session fallback is a hint for existing link bookkeeping, not proof of health.
-$m17DisplayState = $m17Snapshot === null
+if (in_array('M17', $recoveryPending, true)) {
+    $m17Helper['active'] = false;
+    $m17Helper['ready'] = false;
+}
+$m17DisplayState = in_array('M17', $recoveryPending, true) ? 'Recovery pending' : ($m17Snapshot === null
     ? 'Checking status'
     : (!empty($m17Helper['active'])
         ? 'Connected: ' . (string) ($m17Helper['target'] ?? '')
-        : (!empty($m17Helper['running']) ? 'Starting/Stopping' : (empty($m17Helper['ok']) ? 'Status unavailable' : 'Idle')));
+        : (!empty($m17Helper['running']) ? 'Starting/Stopping' : (empty($m17Helper['ok']) ? 'Status unavailable' : 'Idle'))));
 $networkStatus = [
     'm17' => [
         'state' => $m17DisplayState,
         'label' => $m17DisplayState,
-        'status_verified' => $m17Snapshot !== null,
+        'status_verified' => $m17Observation['verified'],
         'status' => trim((string) ($m17Helper['message'] ?? '')),
         'active' => !empty($m17Helper['active']),
         'running' => !empty($m17Helper['running']),
-        'ready' => !empty($m17Helper['ready']),
+        'ready' => $m17Observation['verified'] && !empty($m17Helper['ready']),
         'audio_recovered' => !empty($m17Helper['audio_recovered']),
+        'recovery_pending' => $m17Helper['recovery_pending'] ?? null,
         'keyed' => !empty($m17Helper['active']) && $nodeTxActive,
         'target' => (string) ($m17Helper['target'] ?? ''),
     ],
@@ -1798,6 +1724,9 @@ $networkStatus = [
         'label' => $ipsc3State,
         'status' => $ipsc3State,
         'active' => $ipsc3Active,
+        'ipsc3_slot' => $ipsc3ActiveSlot,
+        'target_verified' => $ipsc3Helper['target_verified'] ?? null,
+        'target_config_matches' => $ipsc3Helper['target_config_matches'] ?? null,
         'keyed' => $ipsc3Keyed,
         'target' => trim((string) ($ipsc3Helper['target'] ?? '')),
     ],
@@ -1855,7 +1784,29 @@ $networkStatus = [
     ],
 ];
 
+// Keep the established live keyed/activity path independent of cached health.
+// Publish provenance, not the raw helper data (which may include private fields).
+foreach ([
+    'brandmeister' => $bmObservation,
+    'tgif' => $tgifObservation,
+    'ipsc3' => $ipsc3Observation,
+    'm17' => $m17Observation,
+] as $networkKey => $observation) {
+    unset($observation['data']);
+    $networkStatus[$networkKey]['observation'] = $observation;
+    $networkStatus[$networkKey]['status_verified'] = $observation['verified'];
+}
+
+// Do not authorize cleanup from observations spanning a transition.
+$stableGeneration = LifecycleAuthority::observe();
+if ($stableGeneration === null || $stableGeneration !== $observationGeneration) {
+    $stableGeneration = null;
+    $privateNodeLinkLost = false;
+}
+
 $payload = [
+    'lifecycle_generation' => $stableGeneration,
+    'recovery_pending' => $recoveryPending,
     'ok' => true,
     'status' => $lastStatus,
     'status_text' => $lastStatus,
@@ -1905,6 +1856,7 @@ $payload = [
     'private_node_link_lost' => $privateNodeLinkLost,
 
     'bm_receive' => [
+        'recovery_pending' => $bmSnapshot['recovery_pending'] ?? null,
         'available' => $bmReceive['available'],
         'ok' => $bmReceive['ok'],
         'active' => $bmReceive['active'],
@@ -1918,6 +1870,7 @@ $payload = [
 
 
     'ipsc3d' => [
+        'recovery_pending' => $ipsc3Helper['recovery_pending'] ?? null,
         'available' => is_file(dirname(__DIR__) . '/ipsc3/alltune2-ipsc3d-helper.sh') && (is_file(dirname(__DIR__) . '/ipsc3/bin/ipsc3d-arm64') || is_file(dirname(__DIR__) . '/ipsc3/bin/ipsc3d-amd64')) && is_file(dirname(__DIR__) . '/ipsc3/config/ipsc3d.ini'),
         'ok' => !empty($ipsc3Helper['ok']),
         'active' => !empty($ipsc3Helper['active']),
@@ -1930,6 +1883,7 @@ $payload = [
     ],
 
     'tgifd' => [
+        'recovery_pending' => $tgifd['recovery_pending'] ?? null,
         'available' => $tgifd['available'],
         'ok' => $tgifd['ok'],
         'active' => $tgifd['active'],

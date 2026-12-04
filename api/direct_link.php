@@ -8,6 +8,9 @@ require_once dirname(__DIR__) . '/app/Support/Config.php';
 require_once dirname(__DIR__) . '/app/Support/AppAuth.php';
 require_once dirname(__DIR__) . '/app/Support/ApiAuthGuard.php';
 
+require_once dirname(__DIR__) . '/app/Support/LifecycleAuthority.php';
+
+use App\Support\LifecycleAuthority;
 use App\Support\ApiAuthGuard;
 use App\Support\Config;
 
@@ -16,21 +19,8 @@ header('Content-Type: application/json; charset=UTF-8');
 $config = new Config(dirname(__DIR__) . '/config.ini');
 ApiAuthGuard::requireLoginIfEnabled($config);
 
-$GLOBALS['mode_switch_lock_handle'] = null;
-
-function release_mode_switch_lock(): void
-{
-    $handle = $GLOBALS['mode_switch_lock_handle'] ?? null;
-    if (is_resource($handle)) {
-        @flock($handle, LOCK_UN);
-        @fclose($handle);
-    }
-    $GLOBALS['mode_switch_lock_handle'] = null;
-}
-
 function respond(array $payload, int $statusCode = 200): never
 {
-    release_mode_switch_lock();
     http_response_code($statusCode);
     echo json_encode($payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES);
     exit;
@@ -49,23 +39,6 @@ function request_data(): array
     }
 
     return $_POST;
-}
-
-function acquire_mode_switch_lock(): mixed
-{
-    $handle = @fopen(sys_get_temp_dir() . '/alltune2-mode-switch.lock', 'c');
-    if (!is_resource($handle) || !@flock($handle, LOCK_EX | LOCK_NB)) {
-        if (is_resource($handle)) {
-            @fclose($handle);
-        }
-        return null;
-    }
-
-    $GLOBALS['mode_switch_lock_handle'] = $handle;
-    register_shutdown_function(static function (): void {
-        release_mode_switch_lock();
-    });
-    return $handle;
 }
 
 function shell_run(string $command): string
@@ -679,17 +652,21 @@ if (!in_array($action, ['connect', 'disconnect', 'disconnect_selected', 'disconn
     respond(direct_payload($_SESSION['last_status'], $hasRealDvSwitchNode ? $dvSwitchNode : ''), 400);
 }
 
+// All direct-link commands may share Asterisk link state with connect.php
+// (including Disconnect All). Keep the request-scoped authority until exit.
+if (!LifecycleAuthority::acquire(0.0)) {
+    respond(['ok' => false, 'status_text' => 'ERROR: ANOTHER NODE TRANSITION IS IN PROGRESS'], 409);
+}
+if (!LifecycleAuthority::advance()) {
+    respond(['ok' => false, 'status_text' => 'ERROR: LIFECYCLE GENERATION UNAVAILABLE'], 503);
+}
+
 if ($action === 'switch_mode') {
     if ($selectedNode === '' || !in_array($requestedLinkMode, ['transceive', 'local_monitor'], true)) {
         respond(direct_payload('ERROR: INVALID MODE SWITCH', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 422);
     }
     if ($hasRealDvSwitchNode && $selectedNode === $dvSwitchNode) {
         respond(direct_payload('ERROR: USE DVSWITCH MODE SWITCH', $dvSwitchNode), 409);
-    }
-
-    $modeSwitchLock = acquire_mode_switch_lock();
-    if (!is_resource($modeSwitchLock)) {
-        respond(direct_payload('ERROR: ANOTHER MODE SWITCH IS IN PROGRESS', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
     }
 
     $liveDirectNodes = array_map('strval', live_allstar_link_names($myNode));
@@ -767,11 +744,6 @@ if ($action === 'connect') {
 
     $echoDirections = [];
     if ($uiMode === 'ECHO') {
-        $modeSwitchLock = acquire_mode_switch_lock();
-        if (!is_resource($modeSwitchLock)) {
-            respond(direct_payload('ERROR: ANOTHER MODE SWITCH IS IN PROGRESS', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
-        }
-
         $echoDirections = live_echolink_link_directions($myNode);
         $liveEchoNodes = live_echolink_nodes($myNode);
         if ($liveEchoNodes !== [] && count($echoDirections) < count($liveEchoNodes)) {
@@ -805,9 +777,6 @@ if ($action === 'connect') {
             $isEchoLink = direct_node_is_echolink($node, tracked_allstar_ui_mode($node));
             $echoDirection = '';
             if ($isEchoLink) {
-                if (!is_resource($GLOBALS['mode_switch_lock_handle'] ?? null) && !is_resource(acquire_mode_switch_lock())) {
-                    respond(direct_payload('ERROR: ANOTHER ECHOLINK OPERATION IS IN PROGRESS', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
-                }
                 $echoDirection = strtoupper(trim((string) (live_echolink_link_directions($myNode)[$node] ?? '')));
             }
 
@@ -942,10 +911,6 @@ if ($action === 'disconnect_selected') {
     $remainingEchoNodes = [];
     $selectedEchoDirection = '';
     if ($selectedUiMode === 'ECHO') {
-        $echoDisconnectLock = acquire_mode_switch_lock();
-        if (!is_resource($echoDisconnectLock)) {
-            respond(direct_payload('ERROR: ANOTHER ECHOLINK OPERATION IS IN PROGRESS', $dvSwitchNode), 409);
-        }
         $echoDirections = live_echolink_link_directions($myNode);
         $selectedEchoDirection = strtoupper(trim((string) ($echoDirections[$selectedNode] ?? '')));
         $remainingEchoNodes = array_values(array_filter(
@@ -980,10 +945,6 @@ $remainingEchoNodes = [];
 $trackedEchoDirection = '';
 if ($trackedUiMode === 'ECHO' || preg_match('/^3\d{6}$/', $trackedNode) === 1) {
     $trackedUiMode = 'ECHO';
-    $echoDisconnectLock = acquire_mode_switch_lock();
-    if (!is_resource($echoDisconnectLock)) {
-        respond(direct_payload('ERROR: ANOTHER ECHOLINK OPERATION IS IN PROGRESS', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
-    }
     $echoDirections = live_echolink_link_directions($myNode);
     $trackedEchoDirection = strtoupper(trim((string) ($echoDirections[$trackedNode] ?? '')));
     $remainingEchoNodes = array_values(array_filter(

@@ -93,7 +93,12 @@ BACKUP_ROOT="${ALLTUNE2_BACKUP_ROOT:-/var/backups/alltune2}"
 WEB_USER="www-data"
 WEB_GROUP="www-data"
 INSTALLER_MODE="${INSTALLER_MODE:-quiet}"
-QUIET_COMMAND_LOG="${QUIET_COMMAND_LOG:-/tmp/alltune2-setup-command-output.log}"
+QUIET_COMMAND_LOG=""
+INSTALLER_LOG_DIR="/var/log/alltune2-setup"
+INTEGRATION_SNAPSHOT=""
+INTEGRATION_PATHS=()
+INTEGRATION_ACTIVE=0
+APACHE_CONFIG_ROOT="/etc/apache2"
 AUTH_ACTION="normal"
 
 case "${1:-}" in
@@ -184,9 +189,10 @@ quiet_detail() {
 
 init_quiet_command_log() {
     if [[ "$INSTALLER_MODE" != "verbose" ]]; then
-        mkdir -p "$(dirname "$QUIET_COMMAND_LOG")"
-        : > "$QUIET_COMMAND_LOG"
-        chmod 0600 "$QUIET_COMMAND_LOG" 2>/dev/null || true
+        [[ ! -L "$INSTALLER_LOG_DIR" ]] || fail "Installer log directory must not be a symlink."
+        install -d -o root -g root -m 0700 "$INSTALLER_LOG_DIR"
+        chmod 00700 "$INSTALLER_LOG_DIR"
+        QUIET_COMMAND_LOG="$(mktemp "$INSTALLER_LOG_DIR/setup.XXXXXXXX.log")" || fail "Cannot create private installer log."
     fi
 }
 
@@ -246,6 +252,126 @@ on_error() {
 
 trap 'on_error $LINENO' ERR
 
+# Protect system integration, not the application checkout or the operating system.
+# The operator must still have the complete pre-update backup and disconnect users.
+integration_snapshot_begin() {
+    local path site resolved i=0
+    local -a paths=(
+        "$ASTERISK_SUDOERS_FILE" "$BMTD_HELPER_SUDOERS_FILE" "$TGIF_HELPER_SUDOERS_FILE"
+        "$M17_HELPER_SUDOERS_FILE" "$IPSC3_HELPER_SUDOERS_FILE" "$MMDVM_BRIDGE_SUDOERS_FILE"
+        "$ASTERISK_SERVICE_SUDOERS_FILE" "$YSFGATEWAY_SUDOERS_FILE"
+        "$BMTD_LOGROTATE_FILE" "$TGIF_LOGROTATE_FILE" "$M17_LOGROTATE_FILE" "$IPSC3_LOGROTATE_FILE"
+        "$TGIF_CONFIG_FILE" "$APACHE_SECURITY_CONF_FILE"
+        "$APACHE_CONFIG_ROOT/conf-available/alltune2-polling.conf"
+        "$APACHE_CONFIG_ROOT/conf-enabled/alltune2-security.conf"
+        "$APACHE_CONFIG_ROOT/conf-enabled/alltune2-polling.conf"
+    )
+    # Use the same resolved target set as the site editor; never follow a site
+    # symlink into an unrelated directory. Refuse unusual managed file types.
+    for site in "$APACHE_CONFIG_ROOT/sites-available/000-default.conf" \
+                "$APACHE_CONFIG_ROOT/sites-available/default-ssl.conf" \
+                "$APACHE_CONFIG_ROOT"/sites-enabled/*.conf; do
+        [[ -e "$site" || -L "$site" ]] || continue
+        resolved="$(readlink -f -- "$site")" || fail "Cannot resolve Apache site: $site"
+        case "$resolved" in
+            "$APACHE_CONFIG_ROOT"/sites-available/*|"$APACHE_CONFIG_ROOT"/sites-enabled/*) ;;
+            *) fail "Apache site target outside managed site directories: $site" ;;
+        esac
+        [[ -f "$resolved" && ! -L "$resolved" ]] || fail "Apache site target is not a regular file: $site"
+        paths+=("$resolved")
+    done
+    for path in "${paths[@]}"; do
+        if [[ -L "$path" ]]; then
+            case "$path" in
+                "$APACHE_CONFIG_ROOT"/conf-enabled/alltune2-security.conf|"$APACHE_CONFIG_ROOT"/conf-enabled/alltune2-polling.conf) ;;
+                *) fail "Refusing symbolic link in managed integration file: $path" ;;
+            esac
+        elif [[ -e "$path" && ! -f "$path" ]]; then
+            fail "Managed integration path is not a regular file: $path"
+        fi
+        [[ "$path" != *$'\n'* && "$path" != *$'\t'* ]] || fail "Invalid integration path."
+    done
+    [[ ! -L "$BACKUP_ROOT" ]] || fail "Backup root must not be a symbolic link."
+    install -d -o root -g root -m 0700 "$BACKUP_ROOT"
+    chmod 00700 "$BACKUP_ROOT"
+    INTEGRATION_SNAPSHOT="$(mktemp -d "$BACKUP_ROOT/SETUP-INTEGRATION-XXXXXXXX")"
+    chmod 00700 "$INTEGRATION_SNAPSHOT"
+    INTEGRATION_PATHS=()
+    local -A seen=()
+    for path in "${paths[@]}"; do
+        [[ ! ${seen[$path]+present} ]] || continue
+        seen[$path]=1
+        INTEGRATION_PATHS+=("$path")
+        if [[ -e "$path" || -L "$path" ]]; then
+            cp -a -- "$path" "$INTEGRATION_SNAPSHOT/$i"
+            printf '%s\t%s\t%s\n' "$i" present "$path" >> "$INTEGRATION_SNAPSHOT/paths.tsv"
+        else
+            printf '%s\t%s\t%s\n' "$i" absent "$path" >> "$INTEGRATION_SNAPSHOT/paths.tsv"
+        fi
+        i=$((i + 1))
+    done
+    INTEGRATION_ACTIVE=1
+}
+
+integration_snapshot_restore() {
+    local i=0 path failed=0
+    for path in "${INTEGRATION_PATHS[@]}"; do
+        if ! rm -f -- "$path"; then
+            failed=1
+        elif [[ -e "$INTEGRATION_SNAPSHOT/$i" || -L "$INTEGRATION_SNAPSHOT/$i" ]]; then
+            cp -a -- "$INTEGRATION_SNAPSHOT/$i" "$path" || failed=1
+        fi
+        i=$((i + 1))
+    done
+    if ! apache2ctl configtest; then
+        failed=1
+    elif systemctl is-active --quiet apache2; then
+        systemctl reload apache2 || failed=1
+    fi
+    visudo -c >/dev/null || failed=1
+    logrotate -d /etc/logrotate.conf >/dev/null 2>&1 || failed=1
+    return "$failed"
+}
+
+integration_exit() {
+    local rc="$1"
+    trap - EXIT ERR
+    if [[ "$INTEGRATION_ACTIVE" == 1 ]]; then
+        # Any exit before commit is a failed transaction, even explicit exit 0.
+        [[ "$rc" != 0 ]] || rc=1
+        if integration_snapshot_restore; then
+            warn "Previous integration files restored and checked. Backup: $INTEGRATION_SNAPSHOT"
+        else
+            warn "Integration rollback could not be fully verified. Manual review required. Backup: $INTEGRATION_SNAPSHOT"
+        fi
+    fi
+    exit "$rc"
+}
+
+integration_snapshot_commit() {
+    [[ "$INTEGRATION_ACTIVE" == 1 && "$INTEGRATION_SNAPSHOT" == "$BACKUP_ROOT"/SETUP-INTEGRATION-* && -d "$INTEGRATION_SNAPSHOT" && ! -L "$INTEGRATION_SNAPSHOT" ]] || fail "Invalid integration snapshot at commit."
+    INTEGRATION_ACTIVE=0
+    # Successful setup does not need another retained intermediate backup.
+    rm -rf -- "$INTEGRATION_SNAPSHOT" || warn "Could not remove completed integration snapshot: $INTEGRATION_SNAPSHOT"
+}
+
+check_system_integration_baseline() {
+    run_quiet_command "Existing Apache configuration" apache2ctl configtest || fail "Existing Apache configuration is invalid; repair it before setup."
+    run_quiet_command "Existing sudoers configuration" visudo -c || fail "Existing sudoers configuration is invalid; repair it before setup."
+    run_quiet_command "Existing logrotate configuration" logrotate -d /etc/logrotate.conf || fail "Existing logrotate configuration is invalid; repair it before setup."
+}
+
+validate_system_integration() {
+    run_quiet_command "Apache configuration validation" apache2ctl configtest || fail "Generated Apache configuration is invalid."
+    run_quiet_command "Sudoers configuration validation" visudo -c || fail "Generated sudoers configuration is invalid."
+    run_quiet_command "Logrotate configuration validation" logrotate -d /etc/logrotate.conf || fail "Generated logrotate configuration is invalid."
+    if systemctl is-active --quiet apache2; then
+        run_quiet_command "Apache reload" systemctl reload apache2 || fail "Apache reload failed."
+    else
+        fail "Apache is not active; setup cannot verify the web service."
+    fi
+}
+
 require_root() {
     if [[ "${EUID}" -ne 0 ]]; then
         fail "Run this script as root."
@@ -270,44 +396,8 @@ require_debian_13() {
     fi
 }
 
-config_has_key() {
-    local key="$1"
-    grep -qE "^[[:space:]]*${key}[[:space:]]*=" "$CONFIG_FILE"
-}
-
-append_config_key_if_missing() {
-    local key="$1"
-    local value="$2"
-
-    if ! config_has_key "$key"; then
-        printf '%s=%s\n' "$key" "$value" >> "$CONFIG_FILE"
-    fi
-}
-
-set_config_key() {
-    local key="$1"
-    local value="$2"
-
-    if [[ ! -f "$CONFIG_FILE" ]]; then
-        fail "Missing config.ini: $CONFIG_FILE"
-    fi
-
-    if config_has_key "$key"; then
-        sed -i "s|^[[:space:]]*${key}[[:space:]]*=.*|${key}=${value}|" "$CONFIG_FILE"
-    else
-        printf '%s=%s\n' "$key" "$value" >> "$CONFIG_FILE"
-    fi
-}
-
 ensure_auth_config_defaults() {
-    if [[ ! -f "$CONFIG_FILE" ]]; then
-        fail "Missing config.ini: $CONFIG_FILE"
-    fi
-
-    # Safe defaults only. Existing values are never changed here.
-    append_config_key_if_missing "ALLTUNE2_AUTH_ENABLED" "0"
-    append_config_key_if_missing "ALLTUNE2_ADMIN_USER" '"admin"'
-    append_config_key_if_missing "ALLTUNE2_ADMIN_PASSWORD_HASH" '""'
+    php "$TOOLS_DIR/alltune2_set_admin_password.php" defaults || fail "Unable to verify authentication settings."
 }
 
 run_auth_password_setup() {
@@ -322,9 +412,8 @@ run_auth_password_setup() {
 
     local pass1=""
     local pass2=""
-    local hash=""
 
-    read -rsp "New admin password: " pass1
+    IFS= read -rsp "New admin password: " pass1 || fail "Password input cancelled."
     echo
 
     if [[ -z "$pass1" ]]; then
@@ -339,7 +428,7 @@ run_auth_password_setup() {
         exit 1
     fi
 
-    read -rsp "Confirm admin password: " pass2
+    IFS= read -rsp "Confirm admin password: " pass2 || fail "Password confirmation cancelled."
     echo
 
     if [[ "$pass1" != "$pass2" ]]; then
@@ -353,16 +442,10 @@ run_auth_password_setup() {
         exit 1
     fi
 
-    hash="$(printf '%s' "$pass1" | php -r '$p = stream_get_contents(STDIN); echo password_hash($p, PASSWORD_DEFAULT), PHP_EOL;')"
-
-    set_config_key "ALLTUNE2_ADMIN_USER" '"admin"'
-    set_config_key "ALLTUNE2_AUTH_ENABLED" "1"
-    set_config_key "ALLTUNE2_ADMIN_PASSWORD_HASH" "\"${hash}\""
-
-    unset pass1 pass2 hash
-
-    chmod 0640 "$CONFIG_FILE"
-    chown root:"$WEB_GROUP" "$CONFIG_FILE"
+    # Validate and publish the enabled flag and hash in one atomic replacement.
+    # No password is passed as a process argument or logged.
+    printf '%s' "$pass1" | php "$TOOLS_DIR/alltune2_set_admin_password.php" set || fail "Password was not changed (maximum 72 bytes)."
+    unset pass1 pass2
 
     echo
     echo "[OK] Web login enabled."
@@ -388,11 +471,7 @@ run_auth_disable() {
     echo "The existing password hash will be kept."
     echo
 
-    set_config_key "ALLTUNE2_ADMIN_USER" '"admin"'
-    set_config_key "ALLTUNE2_AUTH_ENABLED" "0"
-
-    chmod 0640 "$CONFIG_FILE"
-    chown root:"$WEB_GROUP" "$CONFIG_FILE"
+    php "$TOOLS_DIR/alltune2_set_admin_password.php" disable || fail "Unable to disable web login."
 
     echo "[OK] Web login disabled."
     echo "[OK] Existing password hash was kept."
@@ -430,6 +509,8 @@ install_minimum_packages_if_possible() {
         python3
         cron
         logrotate
+        iproute2
+        util-linux
         openssl
         libstdc++6
         libcodec2-1.2
@@ -465,6 +546,10 @@ check_runtime_tools() {
     command -v apache2ctl >/dev/null 2>&1 || fail "apache2ctl is not installed or not in PATH."
     command -v a2enconf >/dev/null 2>&1 || fail "a2enconf is not installed or not in PATH."
     command -v logrotate >/dev/null 2>&1 || fail "logrotate is not installed or not in PATH."
+    local tool
+    for tool in ss timeout flock ldd sha256sum; do
+        command -v "$tool" >/dev/null 2>&1 || fail "Required runtime tool missing: $tool"
+    done
 }
 
 check_web_user() {
@@ -518,28 +603,7 @@ make_dirs() {
 }
 
 create_config_example() {
-    if [[ ! -f "$CONFIG_EXAMPLE_FILE" ]]; then
-        log "Creating config.ini.example..."
-        cat > "$CONFIG_EXAMPLE_FILE" <<'EOF'
-MYNODE="YOUR NODE"
-DVSWITCH_NODE="YOUR DVSWITCH NODE"
-BM_SelfcarePassword="CHANGE_ME"
-TGIF_HotspotSecurityKey="CHANGE_ME"
-DSTAR_ENABLED=0
-P25_ENABLED=0
-NXDN_ENABLED=0
-
-# Optional web login / security
-# Disabled by default. Leave ALLTUNE2_AUTH_ENABLED=0 for normal current behavior.
-ALLTUNE2_AUTH_ENABLED=0
-ALLTUNE2_ADMIN_USER="admin"
-ALLTUNE2_ADMIN_PASSWORD_HASH=""
-
-EOF
-    else
-        log "config.ini.example already exists."
-    fi
-
+    [[ -f "$CONFIG_EXAMPLE_FILE" ]] || fail "Required main config example is missing: $CONFIG_EXAMPLE_FILE"
     chmod 0644 "$CONFIG_EXAMPLE_FILE"
     chown root:root "$CONFIG_EXAMPLE_FILE"
 }
@@ -695,12 +759,7 @@ PYCONFIG
 create_favorites_if_missing() {
     if [[ ! -f "$FAVORITES_FILE" ]]; then
         log "Creating shared favorites file..."
-        cat > "$FAVORITES_FILE" <<'EOF'
-9990|Parrot|TGIF Parrot|TGIF
-9050|East Coast Reflector|East Coast TGIF|TGIF
-23510|CQ-UK World Wide|CQ-World Wide TGIF|TGIF
-parrot.ysfreflector.de:42020|Fusion Parrot|YSF Parrot|YSF
-EOF
+        install -m 0664 -o "$WEB_USER" -g "$WEB_GROUP" "$DATA_DIR/favorites.example.txt" "$FAVORITES_FILE"
     else
         log "favorites.txt already exists. Preserving current contents."
     fi
@@ -748,84 +807,9 @@ is_placeholder_value() {
 }
 
 tgifd_ini_set_if_placeholder_or_missing() {
-    local section="$1"
-    local key="$2"
-    local value="$3"
-
-    [[ -n "$value" ]] || return 0
-    is_placeholder_value "$value" && return 0
-
-    python3 - "$TGIF_CONFIG_FILE" "$section" "$key" "$value" <<'PYTGIFDINI'
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-section = sys.argv[2]
-key = sys.argv[3]
-value = sys.argv[4]
-
-text = path.read_text() if path.exists() else ""
-lines = text.splitlines()
-changed = False
-
-placeholder_tokens = (
-    "", "YOUR", "Your", "CHANGE_ME", "PLACEHOLDER", "YOURCALL",
-    "YOUR_DMR_ID", "YOUR_HOTSPOT", "YOUR_TGIF_SECURITY_KEY", "000000000"
-)
-
-def is_placeholder(v: str) -> bool:
-    raw = v.strip().strip('"')
-    if raw == "":
-        return True
-    return any(token in raw for token in placeholder_tokens if token)
-
-quoted_placeholder_keys = {"security_key", "mynode", "private_node"}
-
-def render_value(k: str, v: str) -> str:
-    raw = v.strip().strip('"')
-    if k.lower() in quoted_placeholder_keys:
-        raw = raw.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{raw}"'
-    return v.strip()
-
-def render_line(k: str, v: str) -> str:
-    return f"{k}={render_value(k, v)}"
-
-start = None
-end = len(lines)
-for i, line in enumerate(lines):
-    if line.strip().lower() == f"[{section}]".lower():
-        start = i
-        for j in range(i + 1, len(lines)):
-            if lines[j].strip().startswith("[") and lines[j].strip().endswith("]"):
-                end = j
-                break
-        break
-
-if start is None:
-    if lines and lines[-1].strip():
-        lines.append("")
-    lines.extend([f"[{section}]", render_line(key, value)])
-    changed = True
-else:
-    key_line = None
-    for i in range(start + 1, end):
-        if "=" not in lines[i]:
-            continue
-        left, right = lines[i].split("=", 1)
-        if left.strip().lower() == key.lower():
-            key_line = i
-            if is_placeholder(right):
-                lines[i] = render_line(key, value)
-                changed = True
-            break
-    if key_line is None:
-        lines.insert(end, render_line(key, value))
-        changed = True
-
-if changed:
-    path.write_text("\n".join(lines).rstrip() + "\n")
-PYTGIFDINI
+    local quote=0
+    case "$2" in mynode|private_node|security_key) quote=1 ;; esac
+    backend_ini_set_if_placeholder_or_missing "$TGIF_CONFIG_FILE" "$1" "$2" "$3" "$quote"
 }
 
 create_tgifd_config_example_if_missing() {
@@ -916,6 +900,7 @@ sync_tgifd_config_from_system_if_safe() {
 }
 
 check_tgifd_config_content() {
+    check_ini_example_schema_required "$TGIF_CONFIG_FILE" "$TGIF_CONFIG_EXAMPLE" TGIFD || fail "TGIFD config schema validation failed."
     log "Checking TGIFD config content..."
 
     local placeholders_regex='YOUR|Your|YOURCALL|CHANGE_ME|PLACEHOLDER|000000000'
@@ -964,85 +949,9 @@ create_bmtd_config_if_missing() {
 }
 
 bmtd_ini_set_if_placeholder_or_missing() {
-    local section="$1"
-    local key="$2"
-    local value="$3"
-
-    [[ -n "$value" ]] || return 0
-    is_placeholder_value "$value" && return 0
-
-    python3 - "$BMTD_CONFIG_FILE" "$section" "$key" "$value" <<'PYBMTDINI'
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-section = sys.argv[2]
-key = sys.argv[3]
-value = sys.argv[4]
-
-text = path.read_text() if path.exists() else ""
-lines = text.splitlines()
-changed = False
-
-placeholder_tokens = (
-    "", "YOUR", "Your", "CHANGE_ME", "PLACEHOLDER", "YOURCALL",
-    "YOUR_DMR_ID", "YOUR_CALLSIGN", "YOUR_BRANDMEISTER_HOTSPOT_PASSWORD",
-    "YOUR_ALLSTAR_NODE", "YOUR_DVSWITCH_NODE", "000000000"
-)
-
-def is_placeholder(v: str) -> bool:
-    raw = v.strip().strip('"')
-    if raw == "":
-        return True
-    return any(token in raw for token in placeholder_tokens if token)
-
-quoted_keys = {"password", "mynode", "private_node"}
-
-def render_value(k: str, v: str) -> str:
-    raw = v.strip().strip('"')
-    if k.lower() in quoted_keys:
-        raw = raw.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{raw}"'
-    return v.strip()
-
-def render_line(k: str, v: str) -> str:
-    return f"{k}={render_value(k, v)}"
-
-start = None
-end = len(lines)
-for i, line in enumerate(lines):
-    if line.strip().lower() == f"[{section}]".lower():
-        start = i
-        for j in range(i + 1, len(lines)):
-            if lines[j].strip().startswith("[") and lines[j].strip().endswith("]"):
-                end = j
-                break
-        break
-
-if start is None:
-    if lines and lines[-1].strip():
-        lines.append("")
-    lines.extend([f"[{section}]", render_line(key, value)])
-    changed = True
-else:
-    key_line = None
-    for i in range(start + 1, end):
-        if "=" not in lines[i]:
-            continue
-        left, right = lines[i].split("=", 1)
-        if left.strip().lower() == key.lower():
-            key_line = i
-            if is_placeholder(right):
-                lines[i] = render_line(key, value)
-                changed = True
-            break
-    if key_line is None:
-        lines.insert(end, render_line(key, value))
-        changed = True
-
-if changed:
-    path.write_text("\n".join(lines).rstrip() + "\n")
-PYBMTDINI
+    local quote=0
+    case "$2" in mynode|password|private_node) quote=1 ;; esac
+    backend_ini_set_if_placeholder_or_missing "$BMTD_CONFIG_FILE" "$1" "$2" "$3" "$quote"
 }
 
 sync_bmtd_config_from_system_if_safe() {
@@ -1082,6 +991,7 @@ sync_bmtd_config_from_system_if_safe() {
 }
 
 check_bmtd_config_content() {
+    check_ini_example_schema_required "$BMTD_CONFIG_FILE" "$BMTD_CONFIG_EXAMPLE" BMTD || fail "BMTD config schema validation failed."
     log "Checking BMTD config content..."
 
     local placeholders_regex='YOUR|Your|YOURCALL|CHANGE_ME|PLACEHOLDER|000000000'
@@ -1159,7 +1069,7 @@ if start is None:
 else:
     found = None
     for i in range(start + 1, end):
-        if "=" not in lines[i]:
+        if "=" not in lines[i] or lines[i].lstrip().startswith(("#", ";")):
             continue
         left, right = lines[i].split("=", 1)
         if left.strip().lower() == key.lower():
@@ -1298,6 +1208,20 @@ sync_ipsc3d_config_from_system_if_safe() {
     chown root:"$WEB_GROUP" "$IPSC3_CONFIG_FILE"
 }
 
+check_existing_backend_configs() {
+    local spec kind live example
+    for spec in "bmtd|$BMTD_CONFIG_FILE|$BMTD_CONFIG_EXAMPLE" \
+        "tgifd|$TGIF_CONFIG_FILE|$TGIF_CONFIG_EXAMPLE" \
+        "m17d|$M17_CONFIG_FILE|$M17_CONFIG_EXAMPLE" \
+        "ipsc3d|$IPSC3_CONFIG_FILE|$IPSC3_CONFIG_EXAMPLE"; do
+        IFS='|' read -r kind live example <<<"$spec"
+        if [[ -e "$live" ]]; then
+            python3 "$BACKEND_CONFIG_MIGRATOR" --check "$live" "$example" "$kind" >/dev/null || \
+                fail "Existing $kind configuration failed migration preflight; no backend was stopped."
+        fi
+    done
+}
+
 migrate_backend_configs_if_needed() {
     local specs=(
         "bmtd|$BMTD_CONFIG_FILE|$BMTD_CONFIG_EXAMPLE"
@@ -1325,8 +1249,8 @@ migrate_backend_configs_if_needed() {
 
     local stamp backup_root
     stamp="$(date +%Y%m%d-%H%M%S)"
-    backup_root="$BACKUP_ROOT/BACKEND-CONFIG-MIGRATION-$stamp"
-    mkdir -p "$backup_root"
+    mkdir -p "$BACKUP_ROOT"
+    backup_root="$(mktemp -d "$BACKUP_ROOT/BACKEND-CONFIG-MIGRATION-$stamp-XXXXXXXX")" || fail "Unable to create configuration migration backup."
     chmod 0700 "$backup_root"
 
     for spec in "${specs[@]}"; do
@@ -1431,11 +1355,10 @@ prepare_native_binary() {
     chmod 0755 "$binary"
     chown root:root "$binary"
     [[ -x "$binary" ]] || fail "$label binary is not executable: $binary"
-    if command -v ldd >/dev/null 2>&1; then
-        if ldd "$binary" 2>/dev/null | grep -q 'not found'; then
-            ldd "$binary" 2>/dev/null || true
-            fail "$label binary has missing runtime libraries. Setup installed the supported runtime packages, but this binary still has unresolved dependencies."
-        fi
+    local dependencies
+    dependencies="$(ldd "$binary" 2>&1)" || fail "$label runtime library inspection failed."
+    if [[ "$dependencies" == *"not found"* ]]; then
+        fail "$label binary has missing runtime libraries."
     fi
 }
 
@@ -1451,90 +1374,69 @@ backend_process_running() {
     return 1
 }
 
-stop_existing_native_backend() {
-    local label="$1" helper="$2" selected="$3" arm="$4" amd="$5"
-    if ! backend_process_running "$arm" && ! backend_process_running "$amd"; then return 0; fi
-    [[ -x "$helper" ]] || fail "$label is running but its stop helper is unavailable."
-    "$helper" stop >/dev/null 2>&1 || fail "$label stop failed; disconnect before retrying setup."
-    if backend_process_running "$arm" || backend_process_running "$amd"; then
-        fail "$label remains active after stop; disconnect before retrying setup."
+require_idle_native_backends() {
+    local binary marker state
+    for binary in "$BMTD_BINARY_ARM" "$BMTD_BINARY_AMD" "$TGIF_BINARY_ARM" "$TGIF_BINARY_AMD" "$IPSC3_BINARY_ARM" "$IPSC3_BINARY_AMD" "$M17_BINARY_ARM" "$M17_BINARY_AMD"; do
+        if backend_process_running "$binary"; then
+            fail "Native backend still running. Disconnect DVSwitch and verify recovery before updating."
+        fi
+    done
+    for marker in "$RUN_DIR/alltune2-bmtd.state" "$RUN_DIR/alltune2-tgifd.state" "$RUN_DIR/alltune2-ipsc3d.state" /run/alltune2-m17-recovery.sha256; do
+        [[ ! -e "$marker" && ! -L "$marker" ]] || fail "Backend recovery record remains. Complete recovery before setup."
+    done
+    # list-units succeeds with no rows for a fresh installation with no transient unit.
+    state=$(systemctl list-units --all --full --plain --no-legend alltune2-m17d.service) || fail "Cannot observe M17 service state."
+    if [[ -n "$state" ]]; then
+        local unit load active sub remainder
+        [[ "$state" != *$'\n'* ]] || fail "Ambiguous M17 service state."
+        read -r unit load active sub remainder <<< "$state"
+        [[ "$unit" == alltune2-m17d.service && ( "$active" == inactive || "$active" == failed ) ]] || fail "M17 service active, transitioning or unknown; complete recovery before setup."
     fi
-}
-
-stop_existing_m17d_if_running() { stop_existing_native_backend M17D "$M17_HELPER" "$M17_BINARY" "$M17_BINARY_ARM" "$M17_BINARY_AMD"; }
-stop_existing_ipsc3d_if_running() { stop_existing_native_backend IPSC3D "$IPSC3_HELPER" "$IPSC3_BINARY" "$IPSC3_BINARY_ARM" "$IPSC3_BINARY_AMD"; }
-
-prepare_bmtd_binary() {
-    log "Checking shipped BMTD binary..."
-
-    [[ -f "$BMTD_HELPER" ]] || fail "BMTD helper not found: $BMTD_HELPER"
-    [[ -f "$BMTD_BINARY" ]] || fail "BMTD binary not found: $BMTD_BINARY"
-
-    chmod 0755 "$BMTD_BINARY"
-    chown root:root "$BMTD_BINARY"
-
-    [[ -x "$BMTD_BINARY" ]] || fail "BMTD binary is not executable: $BMTD_BINARY"
-
-    local arch
-    arch="$(detect_system_arch)"
-    case "$arch" in
-        arm64|aarch64|amd64|x86_64) ;;
-        *)
-            fail "Unsupported architecture for BMTD binary: ${arch:-unknown}. Supported: arm64/aarch64 and amd64/x86_64."
-            ;;
-    esac
-    quiet_detail "BMTD binary selected for ${arch}: $BMTD_BINARY"
-
-    if command -v ldd >/dev/null 2>&1; then
-        if ldd "$BMTD_BINARY" 2>/dev/null | grep -q "not found"; then
-            ldd "$BMTD_BINARY" 2>/dev/null || true
-            fail "BMTD binary has missing runtime libraries. Install the missing runtime packages and rerun setup."
+    # Existing configured private link must be absent, including Local Monitor.
+    [[ ! -L "$CONFIG_FILE" ]] || fail "Unexpected config.ini symlink."
+    if [[ -f "$CONFIG_FILE" ]]; then
+        local main private
+        local nodes
+        nodes=$(python3 - "$CONFIG_FILE" <<'PYNODEPAIR'
+import re, sys
+values = {}
+for line in open(sys.argv[1]):
+    m = re.match(r'^[ \t]*(MYNODE|DVSWITCH_NODE)[ \t]*=', line)
+    if not m: continue
+    key = m[1]
+    if key in values: raise SystemExit(1)
+    value = re.fullmatch(r'\s*(?:"([^"\r\n]*)"|([0-9]+))\s*(?:[;#].*)?', line[m.end():])
+    if not value: raise SystemExit(1)
+    values[key] = value[1] if value[1] is not None else value[2]
+if set(values) != {'MYNODE', 'DVSWITCH_NODE'}: raise SystemExit(1)
+print(values['MYNODE'] + '\t' + values['DVSWITCH_NODE'])
+PYNODEPAIR
+) || fail "Cannot read unique main/private node settings."
+        IFS=$'\t' read -r main private <<< "$nodes"
+        if [[ "$main" =~ ^[0-9]+$ && "$private" =~ ^[0-9]+$ ]]; then
+            source "$BIN_DIR/alltune2-private-link.sh"
+            [[ $(private_link_state "$ASTERISK_BIN" "$main" "$private") == absent ]] || fail "Private link present or unverified; disconnect DVSwitch first."
+        elif [[ "$main" != 'YOUR NODE' || "$private" != 'YOUR DVSWITCH NODE' ]]; then
+            fail "Cannot verify private link with incomplete node settings; review config.ini before setup."
         fi
     fi
 }
+
+prepare_bmtd_binary() { prepare_native_binary BMTD "$BMTD_HELPER" "$BMTD_BINARY"; }
 
 check_bmtd_binary() {
     [[ -x "$BMTD_BINARY" ]] || fail "BMTD binary missing or not executable: $BMTD_BINARY"
     log "BMTD binary exists: $BMTD_BINARY"
 }
 
-stop_existing_bmtd_if_running() { stop_existing_native_backend BMTD "$BMTD_HELPER" "$BMTD_BINARY" "$BMTD_BINARY_ARM" "$BMTD_BINARY_AMD"; }
 
-prepare_tgifd_binary() {
-    log "Checking shipped TGIFD binary..."
-
-    [[ -f "$TGIF_HELPER" ]] || fail "TGIFD helper not found: $TGIF_HELPER"
-    [[ -f "$TGIF_BINARY" ]] || fail "TGIFD binary not found: $TGIF_BINARY"
-
-    chmod 0755 "$TGIF_BINARY"
-    chown root:root "$TGIF_BINARY"
-
-    [[ -x "$TGIF_BINARY" ]] || fail "TGIFD binary is not executable: $TGIF_BINARY"
-
-    local arch
-    arch="$(detect_system_arch)"
-    case "$arch" in
-        arm64|aarch64|amd64|x86_64) ;;
-        *)
-            fail "Unsupported architecture for TGIFD binary: ${arch:-unknown}. Supported: arm64/aarch64 and amd64/x86_64."
-            ;;
-    esac
-    quiet_detail "TGIFD binary selected for ${arch}: $TGIF_BINARY"
-
-    if command -v ldd >/dev/null 2>&1; then
-        if ldd "$TGIF_BINARY" 2>/dev/null | grep -q "not found"; then
-            ldd "$TGIF_BINARY" 2>/dev/null || true
-            fail "TGIFD binary has missing runtime libraries. Install the missing runtime packages and rerun setup."
-        fi
-    fi
-}
+prepare_tgifd_binary() { prepare_native_binary TGIFD "$TGIF_HELPER" "$TGIF_BINARY"; }
 
 check_tgifd_binary() {
     [[ -x "$TGIF_BINARY" ]] || fail "TGIFD binary missing or not executable: $TGIF_BINARY"
     log "TGIFD binary exists: $TGIF_BINARY"
 }
 
-stop_existing_tgifd_if_running() { stop_existing_native_backend TGIFD "$TGIF_HELPER" "$TGIF_BINARY" "$TGIF_BINARY_ARM" "$TGIF_BINARY_AMD"; }
 
 
 
@@ -1543,6 +1445,7 @@ check_required_repo_files() {
 
     local required_files=(
         "$APP_DIR/README.md"
+        "$APP_DIR/alltune2uninstallhowto.txt"
         "$APP_DIR/VERSION"
         "$APP_DIR/.gitignore"
         "$APP_DIR/setup_alltune2.sh"
@@ -1551,13 +1454,31 @@ check_required_repo_files() {
         "$BMTD_BINARY_AMD"
         "$BMTD_CONFIG_EXAMPLE"
         "$APP_DIR/app/Support/Config.php"
+        "$APP_DIR/app/Support/AppSession.php"
+        "$APP_DIR/app/Support/AppAuth.php"
+        "$APP_DIR/app/Support/AppCsrf.php"
+        "$APP_DIR/app/Support/ApiAuthGuard.php"
+        "$APP_DIR/app/Support/FavoritesStore.php"
+        "$APP_DIR/app/Support/LifecycleAuthority.php"
         "$STATUS_CACHE_HELPER"
         "$STATUS_CACHE_REFRESH"
         "$BACKEND_CONFIG_MIGRATOR"
+        "$BIN_DIR/alltune2-dmr-lifecycle.sh"
+        "$BIN_DIR/alltune2-dmr-process.py"
+        "$BIN_DIR/alltune2-private-link.sh"
+        "$BIN_DIR/alltune2-m17-recovery.sh"
+        "$DATA_DIR/favorites.example.txt"
+        "$APP_DIR/LICENSE"
+        "$BMTD_DOCS_DIR/BMTD-COPYRIGHT-NOTICE.md"
+        "$JS_DIR/theme.js"
         "$APP_DIR/api/connect.php"
         "$APP_DIR/api/status.php"
         "$APP_DIR/api/direct_link.php"
+        "$APP_DIR/api/favorites.php"
         "$APP_DIR/public/index.php"
+        "$APP_DIR/public/login.php"
+        "$APP_DIR/public/logout.php"
+        "$APP_DIR/tools/alltune2_set_admin_password.php"
         "$APP_DIR/public/favorites.php"
         "$APP_DIR/public/alltune2_ribbon_bar.php"
         "$APP_DIR/public/assets/js/app.js"
@@ -1585,8 +1506,8 @@ check_required_repo_files() {
     local file
 
     for file in "${required_files[@]}"; do
-        if [[ ! -f "$file" ]]; then
-            warn "Missing required file: $file"
+        if [[ ! -f "$file" || -L "$file" ]]; then
+            warn "Missing required file: $file (or unexpected symlink)"
             missing=1
         fi
     done
@@ -1595,34 +1516,20 @@ check_required_repo_files() {
         fail "Required AllTune2 repo files are missing."
     fi
 
-    if [[ -d "$APP_DIR/.git" ]] && command -v git >/dev/null 2>&1; then
-        local tracked_path
-        while IFS= read -r -d '' tracked_path; do
-            [[ -e "$APP_DIR/$tracked_path" ]] || fail "Tracked release file is missing from checkout: $tracked_path"
-        done < <(git -C "$APP_DIR" ls-files -z)
+    if [[ -e "$APP_DIR/.git" ]]; then
+        command -v git >/dev/null 2>&1 || fail "Git is required to verify a Git checkout."
+        local relative_files=() missing_tracked
+        for file in "${required_files[@]}"; do
+            relative_files+=("${file#"$APP_DIR/"}")
+        done
+        # A local untracked replacement must not conceal an incomplete release.
+        git -C "$APP_DIR" ls-files --error-unmatch -- "${relative_files[@]}" >/dev/null || \
+            fail "Required release files are not tracked in Git."
+        missing_tracked="$(git -C "$APP_DIR" ls-files --deleted)" || fail "Unable to inspect tracked release files."
+        [[ -z "$missing_tracked" ]] || fail "Tracked release files are missing from checkout: $missing_tracked"
     fi
 
     log "Required repo files and tracked checkout look present."
-}
-
-check_optional_files() {
-    log "Checking optional scaffold files..."
-
-    local optional_files=(
-        "$APP_DIR/tree.txt"
-        "$APP_DIR/app/State/StatusMapper.php"
-        "$APP_DIR/app/Actions/AllStarAction.php"
-        "$APP_DIR/app/Actions/BrandMeisterAction.php"
-        "$APP_DIR/app/Actions/TGIFAction.php"
-        "$APP_DIR/app/Actions/YSFAction.php"
-    )
-
-    local file
-    for file in "${optional_files[@]}"; do
-        if [[ ! -f "$file" ]]; then
-            quiet_detail "Optional file not found: $file"
-        fi
-    done
 }
 
 check_dvswitch_dependencies() {
@@ -1682,6 +1589,9 @@ set_tree_mode_and_owner() {
 set_permissions() {
     log "Setting ownership and permissions..."
 
+    chown root:root "$APP_DIR"
+    chmod 00755 "$APP_DIR"
+
     local readonly_dirs=(
         "$APP_CODE_DIR"
         "$BIN_DIR"
@@ -1704,6 +1614,7 @@ set_permissions() {
 
     local top_level_files=(
         "$APP_DIR/README.md"
+        "$APP_DIR/alltune2uninstallhowto.txt"
         "$APP_DIR/VERSION"
         "$APP_DIR/.gitignore"
         "$APP_DIR/tree.txt"
@@ -1842,6 +1753,8 @@ install_validated_sudoers_file() {
     }
 
     if [[ -f "$target_file" ]] && cmp -s "$temp_file" "$target_file"; then
+        chown root:root "$target_file"
+        chmod 0440 "$target_file"
         rm -f "$temp_file"
         log "Sudoers file already up to date: $target_file"
         return
@@ -1894,7 +1807,17 @@ check_shell_syntax() {
     bash -n "$M17_RUNNER" || fail "Shell syntax check failed: $M17_RUNNER"
     bash -n "$IPSC3_HELPER" || fail "Shell syntax check failed: $IPSC3_HELPER"
 
-    log "Shell syntax checks passed."
+    local library
+    for library in alltune2-dmr-lifecycle.sh alltune2-private-link.sh alltune2-m17-recovery.sh; do
+        bash -n "$BIN_DIR/$library" || fail "Shell syntax check failed: $BIN_DIR/$library"
+    done
+    python3 - "$BACKEND_CONFIG_MIGRATOR" "$BIN_DIR/alltune2-dmr-process.py" <<'PYSYNTAX' || fail "Python helper syntax check failed."
+import sys
+from pathlib import Path
+for name in sys.argv[1:]:
+    compile(Path(name).read_bytes(), name, 'exec')
+PYSYNTAX
+    log "Shell and Python syntax checks passed."
 }
 
 check_status_cache_runtime() {
@@ -1949,7 +1872,7 @@ prime_status_cache_runtime() {
         [[ -x "$helper" ]] || fail "Status-cache helper missing or not executable for $key: $helper"
 
         if ! output="$(sudo -u "$WEB_USER" sudo -n "$helper" status 2>&1)"; then
-            fail "Status-cache helper failed for $key: ${output:-no output}"
+            fail "Status-cache helper failed for $key (private output omitted)."
         fi
 
         if ! printf '%s\n' "$output" | sudo -u "$WEB_USER" /usr/bin/php -r '
@@ -1957,8 +1880,10 @@ prime_status_cache_runtime() {
             $key = $argv[2];
             $raw = stream_get_contents(STDIN);
             $decoded = json_decode(trim((string)$raw), true);
-            if (!is_array($decoded)) {
-                fwrite(STDERR, "invalid helper JSON\n");
+            if (!is_array($decoded) || ($decoded["ok"] ?? null) !== true
+                || ($decoded["action"] ?? null) !== "status" || ($decoded["active"] ?? null) !== false
+                || !is_bool($decoded["recovery_pending"] ?? null) || $decoded["recovery_pending"] === true) {
+                fwrite(STDERR, "invalid helper status or pending recovery\n");
                 exit(2);
             }
             exit(\App\Support\StatusHelperCache::put($key, $decoded) ? 0 : 3);
@@ -2224,14 +2149,7 @@ normalize_tgifd_log_path() {
 create_or_update_logrotate_files() {
     log "Ensuring AllTune2 log rotation exists without overwriting existing user rules..."
 
-    local before_ok=0
-    if command -v logrotate >/dev/null 2>&1; then
-        if logrotate -d /etc/logrotate.conf >/dev/null 2>&1; then
-            before_ok=1
-        else
-            :
-        fi
-    fi
+    [[ "$INTEGRATION_ACTIVE" == 1 ]] || fail "Logrotate changes require a protected integration snapshot."
 
     mkdir -p "$LOGS_DIR" "$TGIF_DIR"
 
@@ -2265,18 +2183,6 @@ create_or_update_logrotate_files() {
     install_logrotate_rule_without_duplicates "$IPSC3_LOGROTATE_FILE" "$default_one_day_rule" \
         "$IPSC3_LOG_FILE"
 
-    if command -v logrotate >/dev/null 2>&1; then
-        if logrotate -d /etc/logrotate.conf >/dev/null 2>&1; then
-            log "Full logrotate configuration validation passed."
-        elif [[ "$before_ok" -eq 1 ]]; then
-            fail "Full logrotate validation failed after AllTune2 logrotate setup. Review /etc/logrotate.d/alltune2-* and /etc/logrotate.conf."
-        else
-            :
-        fi
-    else
-        quiet_detail "logrotate command not found. Rotation cannot run until logrotate is installed."
-    fi
-
     log "AllTune2 logrotate checks completed. Existing user/system rules were preserved."
 }
 
@@ -2284,17 +2190,9 @@ create_or_update_logrotate_files() {
 create_or_update_apache_security_conf() {
     log "Ensuring Apache security hardening exists..."
 
-    if ! command -v apache2ctl >/dev/null 2>&1; then
-        quiet_detail "apache2ctl not found. Skipping Apache security config install."
-        return
-    fi
+    [[ "$INTEGRATION_ACTIVE" == 1 ]] || fail "Apache changes require a protected integration snapshot."
 
-    if ! command -v a2enconf >/dev/null 2>&1; then
-        quiet_detail "a2enconf not found. Skipping Apache security config install."
-        return
-    fi
-
-    mkdir -p /etc/apache2/conf-available
+    mkdir -p "$APACHE_CONFIG_ROOT/conf-available"
 
     cat > "$APACHE_SECURITY_CONF_FILE" <<EOF
 # AllTune2 security hardening
@@ -2309,7 +2207,7 @@ create_or_update_apache_security_conf() {
     </FilesMatch>
 </Directory>
 
-<DirectoryMatch "^$APP_DIR/(\.git|app|data|docs|logs|run|tools|tgif|bmtd|m17d|ipsc3)(/|$)">
+<DirectoryMatch "^$APP_DIR/(\.git|app|bin|data|docs|logs|run|tools|tgif|bmtd|m17d|ipsc3)(/|$)">
     Require all denied
 </DirectoryMatch>
 EOF
@@ -2318,13 +2216,7 @@ EOF
     chown root:root "$APACHE_SECURITY_CONF_FILE"
 
     a2enconf "$APACHE_SECURITY_CONF_NAME" >/dev/null || fail "Failed to enable Apache security conf: $APACHE_SECURITY_CONF_NAME"
-    apache2ctl configtest >/dev/null 2>&1 || fail "Apache configtest failed after installing $APACHE_SECURITY_CONF_FILE"
-
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet apache2; then
-        systemctl reload apache2 || fail "Failed to reload apache2 after installing $APACHE_SECURITY_CONF_FILE"
-    else
-        quiet_detail "Apache service is not active or systemctl is unavailable. Installed $APACHE_SECURITY_CONF_FILE, but Apache was not reloaded automatically."
-    fi
+    [[ "$(readlink -f -- "$APACHE_CONFIG_ROOT/conf-enabled/$APACHE_SECURITY_CONF_NAME.conf")" == "$APACHE_SECURITY_CONF_FILE" ]] || fail "Apache security configuration enablement mismatch."
 
     log "Installed Apache security conf: $APACHE_SECURITY_CONF_FILE"
 }
@@ -2332,25 +2224,13 @@ EOF
 create_or_update_apache_accesslog_filter() {
     log "Ensuring Apache access log filter exists for AllTune2 polling URLs..."
 
-    if ! command -v apache2ctl >/dev/null 2>&1; then
-        quiet_detail "apache2ctl not found. Skipping Apache access log filter install."
-        return
-    fi
-
-    if [[ ! -d /etc/apache2/sites-available && ! -d /etc/apache2/sites-enabled ]]; then
-        quiet_detail "Apache site directories not found. Skipping Apache access log filter install."
-        return
-    fi
-
-    if ! command -v a2enconf >/dev/null 2>&1; then
-        quiet_detail "a2enconf not found. Skipping Apache access log filter install."
-        return
-    fi
+    [[ "$INTEGRATION_ACTIVE" == 1 ]] || fail "Apache changes require a protected integration snapshot."
+    [[ -d "$APACHE_CONFIG_ROOT/sites-available" && -d "$APACHE_CONFIG_ROOT/sites-enabled" ]] || fail "Apache site directories are missing."
 
     local polling_conf_name="alltune2-polling"
-    local polling_conf_file="/etc/apache2/conf-available/${polling_conf_name}.conf"
+    local polling_conf_file="$APACHE_CONFIG_ROOT/conf-available/${polling_conf_name}.conf"
 
-    mkdir -p /etc/apache2/conf-available
+    mkdir -p "$APACHE_CONFIG_ROOT/conf-available"
 
     cat > "$polling_conf_file" <<'EOF'
 # AllTune2 polling marker for Apache access-log suppression.
@@ -2362,24 +2242,14 @@ EOF
     chown root:root "$polling_conf_file"
 
     a2enconf "$polling_conf_name" >/dev/null || fail "Failed to enable Apache polling conf: $polling_conf_name"
-    apache2ctl configtest >/dev/null 2>&1 || fail "Apache configtest failed after installing $polling_conf_file"
-
-    local restore_file
-    restore_file="$(mktemp "${TMPDIR:-/tmp}/alltune2-apache-accesslog-restore.XXXXXX.json")" || {
-        quiet_detail "Could not create temporary restore file for Apache access log filter."
-        return
-    }
+    [[ "$(readlink -f -- "$APACHE_CONFIG_ROOT/conf-enabled/$polling_conf_name.conf")" == "$polling_conf_file" ]] || fail "Apache polling configuration enablement mismatch."
     local patch_output
-
-    if ! patch_output="$(python3 - "$restore_file" <<'PYAPACHE'
-import json
-import os
+    if ! patch_output="$(python3 - "$APACHE_CONFIG_ROOT" <<'PYAPACHE'
 import pathlib
 import re
 import sys
 
-restore_file = pathlib.Path(sys.argv[1])
-restore_items = {}
+config_root = pathlib.Path(sys.argv[1])
 
 # Each application marks only its own polling requests in conf-enabled.
 # This shared CustomLog hook suppresses normal polling, and can also preserve
@@ -2413,8 +2283,8 @@ def replacement_for_line(line: str):
 
     return None
 
-site_available = pathlib.Path(os.environ.get('ALLTUNE2_APACHE_SITES_AVAILABLE', '/etc/apache2/sites-available'))
-site_enabled = pathlib.Path(os.environ.get('ALLTUNE2_APACHE_SITES_ENABLED', '/etc/apache2/sites-enabled'))
+site_available = config_root / 'sites-available'
+site_enabled = config_root / 'sites-enabled'
 
 candidate_paths = [
     site_available / '000-default.conf',
@@ -2431,6 +2301,11 @@ if site_enabled.exists():
 seen = set()
 paths = []
 for path in candidate_paths:
+    if not path.exists():
+        continue
+    path = path.resolve(strict=True)
+    if path.parent not in (site_available, site_enabled):
+        raise RuntimeError(f'Unexpected Apache site target: {path}')
     key = str(path)
     if key in seen:
         continue
@@ -2445,8 +2320,7 @@ for path in paths:
     try:
         text = path.read_text()
     except Exception as exc:
-        skipped.append(f'{path}: could not read file: {exc}')
-        continue
+        raise RuntimeError(f'Could not read Apache site: {path}') from exc
 
     lines = text.splitlines(keepends=True)
     new_lines = []
@@ -2475,13 +2349,8 @@ for path in paths:
     if not file_changed:
         continue
 
-    restore_items[str(path)] = text
-    restore_file.write_text(json.dumps(restore_items))
     path.write_text(''.join(new_lines))
     changed.append(str(path))
-
-if restore_items:
-    restore_file.write_text(json.dumps(restore_items))
 
 for item in skipped:
     print(f'SKIPPED {item}')
@@ -2491,71 +2360,12 @@ if not changed:
     print('NO_CHANGES')
 PYAPACHE
 )"; then
-        python3 - "$restore_file" <<'PYFAILRESTORE'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-if p.stat().st_size:
-    for name, content in json.loads(p.read_text()).items():
-        pathlib.Path(name).write_text(content)
-PYFAILRESTORE
-        rm -f "$restore_file"
-        fail "Apache access log filter helper failed; recorded site changes restored."
+        fail "Apache access log filter helper failed."
     fi
-
-    if [[ "$patch_output" == *"SKIPPED"* ]]; then
-        while IFS= read -r line; do
-            [[ "$line" == SKIPPED* ]] && quiet_detail "${line#SKIPPED }"
-        done <<< "$patch_output"
-    fi
-
-    if [[ "$patch_output" != *"CHANGED"* ]]; then
-        rm -f "$restore_file"
-
-        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet apache2; then
-            systemctl reload apache2 || fail "Failed to reload apache2 after installing AllTune2 polling config."
-        else
-            quiet_detail "Apache service is not active or systemctl is unavailable. AllTune2 polling config installed, but Apache was not reloaded automatically."
-        fi
-
-        log "Installed AllTune2 polling marker; existing Apache CustomLog configuration was preserved."
-        return
-    fi
-
-    if ! apache2ctl configtest >/dev/null 2>&1; then
-        warn "Apache configtest failed after installing AllTune2 access log filter. Restoring Apache site files."
-        if [[ -f "$restore_file" ]]; then
-            python3 - "$restore_file" <<'PYRESTORE'
-import json
-import pathlib
-import sys
-
-restore_file = pathlib.Path(sys.argv[1])
-restore_items = json.loads(restore_file.read_text())
-for original, content in restore_items.items():
-    pathlib.Path(original).write_text(content)
-restore_file.unlink(missing_ok=True)
-PYRESTORE
-        fi
-
-        if apache2ctl configtest >/dev/null 2>&1; then
-            quiet_detail "Restored Apache site files. Access log filter was not installed."
-            rm -f "$restore_file"
-            return
-        fi
-
-        rm -f "$restore_file"
-        fail "Apache configtest still fails after restoring access log filter changes. Manual Apache review is required."
-    fi
-
-    rm -f "$restore_file"
-
-    if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet apache2; then
-        systemctl reload apache2 || fail "Failed to reload apache2 after installing AllTune2 access log filter."
-    else
-        quiet_detail "Apache service is not active or systemctl is unavailable. Access log filter installed, but Apache was not reloaded automatically."
-    fi
-
-    log "Installed Apache access log filter for AllTune2 status/ribbon polling URLs."
+    while IFS= read -r line; do
+        quiet_detail "$line"
+    done <<< "$patch_output"
+    log "Installed AllTune2 polling marker; recognized access log rules updated."
 }
 
 
@@ -2635,10 +2445,10 @@ check_status_endpoint_cli() {
     if ! /usr/bin/php -r '
         $raw = file_get_contents($argv[1]);
         $v = json_decode($raw, true);
-        exit(is_array($v) ? 0 : 1);
+        exit(is_array($v) && ($v["ok"] ?? null) === true && is_array($v["system"] ?? null) ? 0 : 1);
     ' "$output_file"; then
         rm -f "$output_file"
-        fail "api/status.php did not return valid JSON as $WEB_USER."
+        fail "api/status.php did not return a successful status response as $WEB_USER."
     fi
 
     rm -f "$output_file"
@@ -2822,27 +2632,22 @@ show_summary() {
 main() {
     require_root
     require_app_dir
+    [[ ! -L /run/lock/alltune2-maintenance.lock ]] || fail "Unexpected maintenance lock symlink."
+    exec 7>>/run/lock/alltune2-maintenance.lock
+    flock -n 7 || fail "Another AllTune2 setup or uninstall is running."
     validate_installer_mode
     init_quiet_command_log
 
-    if [[ "$AUTH_ACTION" == "set-password" ]]; then
+    if [[ "$AUTH_ACTION" != "normal" ]]; then
         check_auth_runtime_tools
         check_web_user
-        make_dirs
-        create_config_example
-        create_config_if_missing
-        ensure_auth_config_defaults
-        run_auth_password_setup
-        exit 0
-    fi
-
-    if [[ "$AUTH_ACTION" == "disable-auth" ]]; then
-        check_web_user
-        make_dirs
-        create_config_example
-        create_config_if_missing
-        ensure_auth_config_defaults
-        run_auth_disable
+        [[ -f "$CONFIG_FILE" && ! -L "$CONFIG_FILE" ]] || fail "Run normal setup before changing web login settings."
+        [[ -f "$TOOLS_DIR/alltune2_set_admin_password.php" && ! -L "$TOOLS_DIR/alltune2_set_admin_password.php" ]] || fail "Password utility missing."
+        if [[ "$AUTH_ACTION" == "set-password" ]]; then
+            run_auth_password_setup
+        else
+            run_auth_disable
+        fi
         exit 0
     fi
 
@@ -2852,6 +2657,12 @@ main() {
     echo "Please wait while AllTune2 installs. This may take some time."
     echo
 
+    step "Checking release checkout before system changes..."
+    check_required_repo_files
+
+    step "Verifying idle native backends before setup..."
+    require_idle_native_backends
+
     step "Installing/checking minimum runtime prerequisites..."
     install_minimum_packages_if_possible
     check_runtime_tools
@@ -2859,23 +2670,27 @@ main() {
     select_backend_binaries_for_arch
 
     step "Checking repo and system dependencies..."
-    check_required_repo_files
-    check_optional_files
     check_dvswitch_dependencies
     check_bmtd_helper_local_paths
 
     step "Checking native backend binaries..."
     validate_release_binaries
+    check_php_syntax
+    check_shell_syntax
+    check_existing_backend_configs
+    check_system_integration_baseline
     prepare_bmtd_binary
     prepare_tgifd_binary
     prepare_m17d_binary
     prepare_ipsc3d_binary
 
+    require_idle_native_backends
     step "Preparing application files..."
     make_dirs
     create_config_example
     create_config_if_missing
     sync_new_main_config_from_system_if_safe
+    require_idle_native_backends
     ensure_auth_config_defaults
     create_favorites_if_missing
 
@@ -2897,21 +2712,20 @@ main() {
     create_ipsc3d_config_if_missing
     sync_ipsc3d_config_from_system_if_safe
 
-    step "Stopping any active native backends after preflight checks..."
-    stop_existing_bmtd_if_running
-    stop_existing_tgifd_if_running
-    stop_existing_m17d_if_running
-    stop_existing_ipsc3d_if_running
+    require_idle_native_backends
 
     step "Migrating native backend configs when required..."
     migrate_backend_configs_if_needed
 
     step "Applying permissions and sudoers..."
     set_permissions
+    integration_snapshot_begin
+    trap 'integration_exit $?' EXIT
     create_or_update_sudoers_files
     create_or_update_logrotate_files
     create_or_update_apache_security_conf
     create_or_update_apache_accesslog_filter
+    validate_system_integration
 
     step "Running installer self-checks..."
     check_php_syntax
@@ -2938,6 +2752,7 @@ main() {
     check_m17_helper_cli
     check_ipsc3_helper_cli
 
+    integration_snapshot_commit
     SETUP_COMPLETED=1
     show_summary
 }

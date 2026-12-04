@@ -2,6 +2,7 @@
 |-- .gitignore
 |-- LICENSE
 |-- README.md
+|-- alltune2uninstallhowto.txt
 |-- VERSION
 |-- api
 |   |-- connect.php
@@ -9,30 +10,21 @@
 |   |-- favorites.php
 |   `-- status.php
 |-- app
-|   |-- Actions
-|   |   |-- ActionInterface.php
-|   |   |-- AllStarAction.php
-|   |   |-- BrandMeisterAction.php
-|   |   |-- TGIFAction.php
-|   |   `-- YSFAction.php
-|   |-- Controllers
-|   |   `-- MainController.php
-|   |-- Services
-|   |   `-- NetworkManager.php
-|   |-- State
-|   |   |-- AppState.php
-|   |   |-- MessageCatalog.php
-|   |   `-- StatusMapper.php
 |   `-- Support
 |       |-- ApiAuthGuard.php
 |       |-- AppAuth.php
 |       |-- AppCsrf.php
 |       |-- AppSession.php
 |       |-- Config.php
-|       |-- Logger.php
+|       |-- FavoritesStore.php
+|       |-- LifecycleAuthority.php
 |       `-- StatusHelperCache.php
 |-- bin
 |   |-- alltune2-backend-config-migrate.py
+|   |-- alltune2-dmr-lifecycle.sh
+|   |-- alltune2-dmr-process.py
+|   |-- alltune2-m17-recovery.sh
+|   |-- alltune2-private-link.sh
 |   `-- alltune2-status-cache-refresh.php
 |-- bmtd
 |   |-- alltune2-bmtd-helper.sh
