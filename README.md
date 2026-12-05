@@ -22,7 +22,7 @@ AllTune2 is a browser-based radio control center for **Debian 13 (ASL3)** on **A
 
 Do not change a working `/opt/MMDVM_Bridge/MMDVM_Bridge.ini` `[General] Id` just because BMTD and TGIFD use separate backends. Leave the existing ID alone if YSF, D-Star, P25, or NXDN are already working.
 
-## Install
+## First-Time Installation
 
 For a new installation, disconnect the DVSwitch private link and confirm normal audio recovery before running setup. Do not interrupt unrelated AllStar or EchoLink connections.
 
@@ -37,7 +37,7 @@ The installer detects architecture and selects the matching bundled BMTD/TGIFD/M
 
 After setup, review and edit the live configuration files listed below before connecting.
 
-## Update
+## Updating an Existing Installation
 
 ```bash
 cd /var/www/html/alltune2
@@ -302,6 +302,26 @@ packet_debug=false
 **Note:** AllTune2 supports native M17 operation. M17-DMR cross-mode operation is not supported.
 
 The supplied M17 gain and AGC values are a baseline. Adjust them only if your local audio path needs a different level.
+
+#### M17 Reflectors and AllStar Transmit Timeouts
+
+Some M17 reflectors carrying extended or bridged transmissions (such as M17-JET E) may exceed the default AllStar three-minute transmit timeout. Received audio may stop even though AllTune2 remains connected to the reflector.
+
+If this occurs, back up `/etc/asterisk/rpt.conf` and adjust `totime` (in milliseconds) under your **main AllStar radio node** section, not the private DVSwitch node or shared node template.
+
+| Setting | Timeout |
+|---|---|
+| `totime = 180000` | 3 minutes (default) |
+| `totime = 600000` | 10 minutes |
+| `totime = 900000` | 15 minutes |
+
+Disconnect active links when safe and restart Asterisk to apply the change:
+
+```bash
+sudo systemctl restart asterisk
+```
+
+**Note:** Increase the timeout only as necessary and within the safe operating limits of your transmitter. This is an AllStar transmit timeout, not an M17 reflector connection timeout.
 
 ### 5. IPSC3 — `ipsc3d.ini`
 
