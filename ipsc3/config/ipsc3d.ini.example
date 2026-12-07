@@ -70,12 +70,8 @@ port = 55555
 security_key = PASSWORD
 
 [control]
-# Local TLV control; TX host/port are used by legacy audio only.
+# Local acknowledged native control (loopback only).
 rx_port = 31103
-timeout_ms = 1000
-tx_host = 127.0.0.1
-tx_port = 31100
-inbound_slot = 2
 
 [native_audio]
 enabled = true

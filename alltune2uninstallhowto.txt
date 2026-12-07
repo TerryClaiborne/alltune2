@@ -64,7 +64,21 @@ for helper in bmtd/alltune2-bmtd-helper.sh tgif/alltune2-tgifd-helper.sh m17d/al
         fail "Backend active or recovery unverified: $helper. Disconnect and recover before retrying."
     fi
 done
-[[ ! -e "$RUN_ROOT/alltune2-m17-recovery.sha256" ]] || fail 'M17 recovery remains pending.'
+for marker in "$RUN_ROOT/alltune2-bmtd.state" "$RUN_ROOT/alltune2-tgifd.state" "$RUN_ROOT/alltune2-ipsc3d.state" "$RUN_ROOT/alltune2-m17-recovery.sha256" "$RUN_ROOT/alltune2-m17-retune-handoff"; do
+    [[ ! -e "$marker" && ! -L "$marker" ]] || fail 'Native recovery remains pending.'
+done
+# A shared legacy cleanup obligation must not be destroyed by uninstall.
+if [[ -e "$APP_DIR/run/alltune2-legacy-route.json" || -L "$APP_DIR/run/alltune2-legacy-route.json" ]]; then
+    [[ -f "$APP_DIR/run/alltune2-legacy-route.json" && ! -L "$APP_DIR/run/alltune2-legacy-route.json" ]] || fail 'Invalid legacy route record.'
+    python3 - "$APP_DIR/run/alltune2-legacy-route.json" <<'PY_LEGACY_IDLE' || fail 'Legacy route cleanup pending or record invalid; recover before uninstall.'
+import json, sys
+with open(sys.argv[1], 'rb') as f:
+    data = f.read(2049)
+if len(data) > 2048: raise SystemExit(1)
+s = json.loads(data)
+if not isinstance(s, dict) or s != {'phase':'idle','mode':'','target':'','grace_until':0} or type(s['grace_until']) not in (int,float): raise SystemExit(1)
+PY_LEGACY_IDLE
+fi
 # Verify the configured private link is actually absent, even in Local Monitor.
 source "$APP_DIR/bin/alltune2-private-link.sh"
 read -r main private < <(python3 - "$APP_DIR/config.ini" <<'PY'
@@ -78,7 +92,7 @@ for line in open(sys.argv[1]):
 print(values['MYNODE'], values['DVSWITCH_NODE'])
 PY
 ) || fail 'Cannot verify configured private node.'
-[[ $(private_link_state /usr/sbin/asterisk "$main" "$private") == absent ]] || fail 'Private link still present or observation unavailable.'
+[[ $(private_link_state /usr/sbin/asterisk "$main" "$private") == absent && $(private_link_state /usr/sbin/asterisk "$private" "$main") == absent ]] || fail 'Private link still present or observation unavailable.'
 # Exact executable paths, including deleted executable instances, not pkill -f.
 for link in /proc/[0-9]*/exe; do
     exe=$(readlink "$link" 2>/dev/null) || continue

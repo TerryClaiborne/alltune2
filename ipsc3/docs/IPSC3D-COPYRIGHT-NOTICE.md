@@ -10,7 +10,7 @@ IPSC3D is intended to be maintained as part of the AllTune2 project tree under:
 ipsc3/
 ```
 
-The IPSC3D implementation includes the IPSC3/Homebrew network client, DMRD handling, TLV / Analog_Bridge audio bridge logic, helper script integration, runtime status handling, configuration examples, and AllTune2 installer support needed to make IPSC3 work from the AllTune2 web interface.
+The IPSC3D implementation includes the IPSC3/Homebrew network client, DMRD handling, native USRP audio and acknowledged local control, helper script integration, runtime status handling, configuration examples, and AllTune2 installer support needed to make IPSC3 work from the AllTune2 web interface.
 
 ## Copyright
 
@@ -24,7 +24,7 @@ This notice documents that the IPSC3D implementation and the AllTune2 IPSC3 inte
 
 ## Project Scope
 
-IPSC3D is designed for AllTune2 and DVSwitch-style systems using Analog_Bridge / TLV audio handling.
+IPSC3D is designed for AllTune2 and DVSwitch-style systems using native USRP audio handling and managed restoration of the existing DVSwitch audio path.
 
 The goal of IPSC3D is to provide:
 

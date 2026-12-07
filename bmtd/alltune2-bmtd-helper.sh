@@ -23,25 +23,16 @@ default_backend_binary() {
 }
 
 BIN_FILE="${BIN_FILE:-$(default_backend_binary)}" || exit 1
-DVSWITCH_SH="${DVSWITCH_SH:-/opt/MMDVM_Bridge/dvswitch.sh}"
 RUN_DIR="$APP_DIR/run"
 LOG_DIR="$APP_DIR/logs"
 PID_FILE="$RUN_DIR/alltune2-bmtd.pid"
-STATE_FILE="$RUN_DIR/alltune2-bmtd.state"
+STATE_FILE="/run/alltune2-bmtd.state"
 TMP_CFG="$RUN_DIR/alltune2-bmtd-live.ini"
 LOG_FILE="$LOG_DIR/bmtd.log"
 ALLTUNE_CFG="$APP_DIR/config.ini"
 DMR_TERM_GRACE_MS=500
 source "$APP_DIR/bin/alltune2-dmr-lifecycle.sh" || exit 1
 source "$APP_DIR/bin/alltune2-private-link.sh" || exit 1
-
-json_escape() {
-python3 - "$1" <<'JSON_ESCAPE'
-import json
-import sys
-print(json.dumps(sys.argv[1]))
-JSON_ESCAPE
-}
 
 ensure_dirs() {
   mkdir -p "$RUN_DIR" "$LOG_DIR"
@@ -76,61 +67,18 @@ read_private_node() {
 
 valid_target() {
   local target="$1"
-  [[ -n "$target" && "$target" =~ ^[0-9]+#?$ ]]
+  [[ "$target" =~ ^[0-9]{1,7}#?$ ]] && [[ "$target" != *# || "${target%#}" =~ [1-9] ]]
 }
 
-listener_31100() {
-  ss -H -lunp 2>/dev/null | awk '$4 ~ /:31100$/ && $0 ~ /Analog_Bridge/ {found=1} END {exit found ? 0 : 1}'
-}
 
-link_present() {
-  local main_node="$1"
-  local private_node="$2"
-  [[ -n "$main_node" && -n "$private_node" ]] || return 1
-
-  /usr/sbin/asterisk -rx "rpt nodes ${main_node}" 2>/dev/null \
-    | grep -Eq "(^|[[:space:]])[TC]${private_node}([[:space:]]|$)"
-}
 
 clear_state() {
+  dmr_publish_observation false
   rm -f "$STATE_FILE" "$PID_FILE" "$TMP_CFG"
 }
 
 status_json() {
-  local ok="$1"
-  local action="$2"
-  local message="$3"
-  local active="$4"
-  local target="$5"
-  local pid="$6"
-  local main_node private_node link="false"
-
-  main_node="$(read_mynode)"
-  private_node="$(read_private_node)"
-
-  if link_present "$main_node" "$private_node"; then
-    link="true"
-  fi
-
-  cat <<EOF
-{
-  "ok": ${ok},
-  "action": $(json_escape "$action"),
-  "message": $(json_escape "$message"),
-  "active": ${active},
-  "recovery_pending": $( [[ -z "$pid" && -e "$STATE_FILE" ]] && echo true || echo false ),
-  "target": $(json_escape "$target"),
-  "bmtd_running": $( [[ -n "$pid" ]] && echo true || echo false ),
-  "mmdvm_bridge": $(json_escape "$(service_state mmdvm_bridge)"),
-  "analog_bridge": $(json_escape "$(service_state analog_bridge)"),
-  "pid": $(json_escape "$pid"),
-  "config_file": $(json_escape "$TMP_CFG"),
-  "state_file": $(json_escape "$STATE_FILE"),
-  "pid_file": $(json_escape "$PID_FILE"),
-  "log_file": $(json_escape "$LOG_FILE"),
-  "private_node_linked": ${link}
-}
-EOF
+  dmr_status_json bmtd_running "$TMP_CFG" "$@"
 }
 
 fail_json() {
@@ -156,29 +104,6 @@ disconnect_private_node() {
   private_link_disconnect_verified /usr/sbin/asterisk "$(read_mynode)" "$(read_private_node)" 20 0.1 2
 }
 
-refresh_private_node() {
-  local main_node private_node
-  main_node="$(read_mynode)"
-  private_node="$(read_private_node)"
-  [[ -n "$main_node" && -n "$private_node" ]] || return 0
-
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 1 ${private_node}" >/dev/null 2>&1 || true
-  sleep 0.25
-  /usr/sbin/asterisk -rx "rpt cmd ${main_node} ilink 3 ${private_node}" >/dev/null 2>&1 || true
-
-  for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    if link_present "$main_node" "$private_node"; then
-      sleep 0.35
-      return 0
-    fi
-    sleep 0.10
-  done
-
-  # If Asterisk is slow to report the token, preserve a short settle instead
-  # of returning immediately and recreating the stale-link race.
-  sleep 0.75
-  return 0
-}
 
 make_live_config() {
   local target="$1"
@@ -196,47 +121,13 @@ enable_bm_network=true
 EOF
 }
 
-native_audio_enabled() {
-  local value
-  value="$(read_ini_value "native_audio" "enabled" "$CFG_FILE")"
-  value="${value,,}"
-
-  case "$value" in
-    1|yes|true|on) return 0 ;;
-    *) return 1 ;;
-  esac
-}
 
 prepare_audio_path() {
   local target="$1"
-
-  if native_audio_enabled; then
-    if ! dmr_prepare_native_audio; then
-      dmr_abort_startup || fail_json "start" "BMTD audio preparation failed; recovery pending." "$target"
-      fail_json "start" "BMTD audio preparation failed; recovery verified." "$target"
-    fi
-
-    refresh_private_node
-    return 0
+  if ! dmr_prepare_native_audio; then
+    dmr_abort_startup || fail_json "start" "BMTD audio preparation failed; recovery pending." "$target"
+    fail_json "start" "BMTD audio preparation failed; recovery verified." "$target"
   fi
-
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || true
-
-  if systemctl is-active --quiet analog_bridge; then
-    systemctl restart analog_bridge >/dev/null 2>&1 || true
-  else
-    systemctl start analog_bridge >/dev/null 2>&1 || true
-  fi
-
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
-    listener_31100 && break
-    sleep 0.10
-  done
-
-  tune_analog_bridge_target "$target"
-  refresh_private_node
-
-  return 0
 }
 
 wait_for_pid() {
@@ -254,51 +145,46 @@ wait_for_pid() {
   return 1
 }
 
-send_tlv_tune() {
-  local target="$1"
-
-  local port
+send_native_tune() {
+  local target="$1" pid="$2" port
   port=$(dmr_control_rx_port "$TMP_CFG") || return 1
-  python3 - "$target" "$port" <<'BMTD_TLV_TUNE'
-import socket
-import sys
-
-target = sys.argv[1].encode("ascii")
-
-if len(target) > 255:
-    raise SystemExit("target too long")
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.sendto(bytes([0x03, len(target)]) + target, ("127.0.0.1", int(sys.argv[2])))
-sock.close()
-BMTD_TLV_TUNE
+  /usr/bin/python3 "$APP_DIR/bin/alltune2-native-control.py" "$port" "$pid" "$target" 1 >/dev/null 2>&1
 }
 
 start_backend() {
-  local target="$1"
+  local target="$1" handoff="${2-}" source="${3:-tgifd}"
+  local audio_check
+  audio_check=$(/usr/bin/python3 "$APP_DIR/bin/alltune2-native-config-check.py" bmtd "$CFG_FILE") ||
+    fail_json start "${audio_check:-Native audio configuration validation unavailable.}" "$target"
   ensure_dirs
   require_file "$BIN_FILE"
   require_file "$CFG_FILE"
   valid_target "$target" || fail_json "start" "Invalid BM talkgroup/private target." "$target"
 
-  if native_audio_enabled; then
-    dmr_usrp_port >/dev/null || fail_json "start" "Invalid native USRP listen port." "$target"
-  fi
+  dmr_usrp_port >/dev/null || fail_json "start" "Invalid native USRP listen port." "$target"
   local existing_pid
   existing_pid="$(find_pid)" || fail_json "start" "BMTD process observation failed." "$target"
-  if [[ -z "$existing_pid" && -e "$STATE_FILE" ]]; then
+  if [[ "$handoff" == handoff ]]; then
+    dmr_resume_allowed "$target" "$source" || fail_json start 'BMTD handoff state unverified; recovery pending.' "$target"
+  elif [[ -z "$existing_pid" && -e "$STATE_FILE" ]]; then
     fail_json "start" "BMTD recovery pending; complete shutdown before startup." "$target"
   fi
-  if [[ -z "$existing_pid" ]] && native_audio_enabled; then
+  if [[ -z "$existing_pid" ]]; then
     dmr_recovery_permitted || fail_json "start" "USRP ownership unknown or conflicting." "$target"
   fi
-  dmr_write_state false "$target" "" || fail_json "start" "BMTD could not record startup recovery obligation." "$target"
+  local recovery_source=""
+  if [[ "$handoff" == handoff ]]; then recovery_source="$source"; fi
+  dmr_write_state false "$target" "" "$recovery_source" "${DMR_HANDOFF_LINK:-absent}" || fail_json "start" "BMTD could not record startup recovery obligation." "$target"
   stop_proc || fail_json "start" "BMTD process termination unverified." "$target" "$(find_pid)"
   if ! make_live_config "$target"; then
     dmr_abort_startup || fail_json "start" "BMTD live config failed; recovery pending." "$target"
     fail_json "start" "BMTD live config failed; recovery verified." "$target"
   fi
-  prepare_audio_path "$target"
+  if [[ "$handoff" == handoff ]]; then
+    dmr_handoff_resume_audio "$target" "$source" || fail_json start 'BMTD handoff audio release unverified; recovery pending.' "$target"
+  else
+    prepare_audio_path "$target"
+  fi
 
   if ! (
     cd "$BMTD_DIR" || return 1
@@ -314,6 +200,14 @@ start_backend() {
     fail_json "start" "BMTD failed to start. Check $LOG_FILE." "$target"
   fi
 
+  if ! wait_for_native_usrp_ready "$pid"; then
+    dmr_abort_startup || fail_json start 'BMTD USRP readiness failed; recovery pending.' "$target"
+    fail_json start 'BMTD USRP readiness failed; recovery verified.' "$target"
+  fi
+  if ! dmr_wait_for_control_target "$TMP_CFG" "$pid" "$target" 1; then
+    dmr_abort_startup || fail_json start 'BMTD target readiness failed; recovery pending.' "$target"
+    fail_json start 'BMTD target readiness failed; recovery verified.' "$target"
+  fi
   dmr_write_state true "$target" "$pid" || fail_json "start" "BMTD state publication failed; recovery required." "$target" "$pid"
   ok_json "start" "BMTD started." true "$target" "$pid"
 }
@@ -340,67 +234,30 @@ tune_mode() {
   fi
 
   # Retune the running backend over its configured local control port.
-  if ! send_tlv_tune "$target"; then
-    fail_json "tune" "BMTD TLV retune failed." "$target" "$pid"
+  if ! send_native_tune "$target" "$pid"; then
+    fail_json "tune" "BMTD retune rejected or outcome unverified." "$target" "$pid"
   fi
   dmr_write_state true "$target" "$pid" || fail_json "tune" "BMTD state publication failed." "$target" "$pid"
   ok_json "tune" "BMTD talkgroup updated live." true "$target" "$pid"
 }
 
-tune_analog_bridge_target() {
-  local target="$1"
 
-  if [[ ! -x "$DVSWITCH_SH" ]]; then
-    fail_json "start" "dvswitch.sh is missing or not executable." "$target"
-  fi
-
-  "$DVSWITCH_SH" mode DMR >/dev/null 2>&1 || true
-  "$DVSWITCH_SH" tune "$target" >/dev/null 2>&1 || {
-    stop_proc || fail_json "start" "BMTD process termination unverified." "$target" "$(find_pid)"
-    reset_analog_bridge_tg0
-    disconnect_private_node || fail_json "start" "BMTD failed startup; private link removal unverified." "$target"
-    clear_state
-    fail_json "start" "Failed to tune BM target $target." "$target"
-  }
-}
-
-reset_analog_bridge_tg0() {
-  if [[ -x "$DVSWITCH_SH" ]]; then
-    "$DVSWITCH_SH" tune 0 >/dev/null 2>&1 || true
-  fi
-}
 
 stop_mode() {
-  local was_native=false pid
+  local pid
   pid="$(find_pid)" || fail_json "stop" "BMTD process observation failed."
   if [[ -z "$pid" && ! -e "$STATE_FILE" ]]; then
     ok_json "stop" "BMTD already inactive." false "" ""
   fi
 
-  if native_audio_enabled; then
-    was_native=true
-  fi
 
-  if [[ -z "$pid" ]]; then
-    # An old state marker does not prove ownership of a currently linked node.
-    [[ "$(private_link_state /usr/sbin/asterisk "$(read_mynode)" "$(read_private_node)")" == absent ]] ||
-      fail_json "stop" "BMTD recovery pending; private link absence not verified."
-  fi
   stop_proc || fail_json "stop" "BMTD process termination unverified." "${target-}" "$(find_pid)"
-  if native_audio_enabled; then
-    dmr_recovery_permitted || fail_json "stop" "USRP ownership unknown or conflicting; recovery withheld." "${target-}"
-  fi
+  dmr_recovery_permitted || fail_json "stop" "USRP ownership unknown or conflicting; recovery withheld." "${target-}"
 
-  if [[ "$was_native" == "true" ]]; then
-    disconnect_private_node || fail_json "stop" "BMTD private link removal unverified."
-    dmr_restore_audio || fail_json "stop" "BMTD audio recovery unverified."
-  else
-    reset_analog_bridge_tg0
-    disconnect_private_node || fail_json "stop" "BMTD private link removal unverified."
-    systemctl stop mmdvm_bridge >/dev/null 2>&1 || fail_json "stop" "Could not stop MMDVM Bridge."
-  fi
+  dmr_retire_stopped_private_link bmtd || fail_json "stop" "BMTD private link removal unverified."
+  dmr_restore_audio || fail_json "stop" "BMTD audio recovery unverified."
 
-  clear_state
+  clear_state || fail_json stop "Recovery marker cleanup failed; recovery unverified."
   status_json true "stop" "Returned to normal mode." false "" ""
 }
 
@@ -424,8 +281,19 @@ status_mode() {
   ok_json "status" "BMTD is not active." false "$target" ""
 }
 
+# Genuine previous-release recovery markers still block transitions.
+# Read-only compatibility observations carry no recovery authority.
+if ! dmr_check_legacy_markers; then
+  echo 'ERROR: Previous-release native recovery marker exists; recover before updating.' >&2
+  exit 1
+fi
 case "${1-}" in
+  lifecycle-inventory) exec /usr/bin/python3 "$APP_DIR/bin/alltune2-dmr-process.py" inventory ;;
   start) start_mode "${2-}" ;;
+  handoff) dmr_handoff_to bmtd tgifd "${2-}" ;;
+  handoff-ipsc3) dmr_handoff_to bmtd ipsc3d "${2-}" "${3-}" "${4-}" ;;
+  handoff-m17) dmr_handoff_to_m17 bmtd "${2-}" ;;
+  resume-handoff) start_backend "${2-}" handoff "${3:-tgifd}" ;;
   tune) tune_mode "${2-}" ;;
   stop) stop_mode ;;
   status) status_mode ;;

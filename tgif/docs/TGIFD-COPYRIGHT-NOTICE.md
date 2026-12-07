@@ -8,7 +8,7 @@ TGIFD replaces the older HBLink-based TGIF backend in AllTune2. It is intended t
 
     tgif/
 
-The TGIFD implementation includes the TGIF network client, TLV / Analog_Bridge audio bridge logic, helper script integration, runtime status handling, configuration examples, and AllTune2 installer support needed to make TGIF work from the AllTune2 web interface.
+The TGIFD implementation includes the TGIF network client, native USRP audio and acknowledged local control, helper script integration, runtime status handling, configuration examples, and AllTune2 installer support needed to make TGIF work from the AllTune2 web interface.
 
 ## Copyright
 
@@ -22,7 +22,7 @@ This notice documents that the TGIFD implementation and the AllTune2 TGIF integr
 
 ## Project Scope
 
-TGIFD is designed for AllTune2 and DVSwitch-style systems using Analog_Bridge / TLV audio handling.
+TGIFD is designed for AllTune2 and DVSwitch-style systems using native USRP audio handling and managed restoration of the existing DVSwitch audio path.
 
 The goal of TGIFD is to provide:
 

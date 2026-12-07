@@ -1135,6 +1135,26 @@ function managed_session_needs_configured_private_node(
         );
 }
 
+// Read the route identity and generation under one nonblocking observation.
+// A status poll never acquires exclusive authority or writes the route record.
+$legacySnapshot = LifecycleAuthority::withObservation(static function (?string $generation): ?array {
+    if ($generation === null) return null;
+    try {
+        return ['generation' => $generation, 'route' => LifecycleAuthority::readLegacyRoute(LifecycleAuthority::directory())];
+    } catch (RuntimeException $e) {
+        return ['generation' => null, 'route' => null, 'invalid' => true];
+    }
+});
+$legacyRecordInvalid = !empty($legacySnapshot['invalid']);
+$originalStatusSession = $_SESSION;
+if ($legacyRecordInvalid) {
+    $_SESSION = LifecycleAuthority::overlayLegacyRoute($_SESSION, ['phase' => 'idle', 'mode' => '', 'target' => '', 'grace_until' => 0]);
+    $_SESSION['last_status'] = 'ERROR: SHARED LEGACY ROUTE STATE INVALID';
+} elseif (is_array($legacySnapshot)) {
+    $_SESSION = LifecycleAuthority::overlayLegacyRoute($_SESSION, $legacySnapshot['route']);
+}
+$overlaidStatusSession = $_SESSION;
+$legacyRecoveryPending = $legacyRecordInvalid || !empty($_SESSION['legacy_cleanup_pending']);
 $selectedMode = normalize_mode((string) ($_SESSION['selected_mode'] ?? 'BM'));
 $lastMode = normalize_mode((string) ($_SESSION['last_mode'] ?? ''));
 $lastTarget = trim((string) ($_SESSION['last_target'] ?? ''));
@@ -1204,8 +1224,15 @@ $helperPreferredKey = !empty($m17PriorityCache['active']) || !empty($m17Priority
 // All session-backed UI state has now been read. Release the lock before
 // Asterisk, AMI, log, Favorites, and any background cache scheduling so
 // connect/disconnect actions are never blocked by a status request.
-$observationGeneration = LifecycleAuthority::observe();
+$observationGeneration = $legacySnapshot['generation'] ?? null;
 $privateNodeGraceUntil = (float) ($_SESSION['private_node_grace_until'] ?? 0);
+// Persist original session preferences/tracking, not shared route identity.
+foreach (array_unique(array_merge(array_keys($originalStatusSession), array_keys($overlaidStatusSession))) as $key) {
+    if (array_key_exists($key, $originalStatusSession) === array_key_exists($key, $overlaidStatusSession) &&
+        ($originalStatusSession[$key] ?? null) === ($overlaidStatusSession[$key] ?? null)) continue;
+    if (array_key_exists($key, $originalStatusSession)) $_SESSION[$key] = $originalStatusSession[$key];
+    else unset($_SESSION[$key]);
+}
 session_write_close();
 
 // Slow backend helpers are intentionally NOT executed on this request path.
@@ -1464,7 +1491,7 @@ if ($privateNodeLinkChecked) {
     }
 }
 
-if ($privateNodeLinked && $managedDvSwitchMode === '' && empty($m17Helper['active'])) {
+if (!$legacyRecoveryPending && $privateNodeLinked && $managedDvSwitchMode === '' && empty($m17Helper['active'])) {
     $runtime = external_dvswitch_runtime_status();
     $runtimeMode = normalize_mode((string) ($runtime['mode'] ?? ''));
     $runtimeTarget = trim((string) ($runtime['target'] ?? ''));
@@ -1807,6 +1834,7 @@ if ($stableGeneration === null || $stableGeneration !== $observationGeneration) 
 $payload = [
     'lifecycle_generation' => $stableGeneration,
     'recovery_pending' => $recoveryPending,
+    'legacy_recovery_pending' => $legacyRecoveryPending,
     'ok' => true,
     'status' => $lastStatus,
     'status_text' => $lastStatus,
@@ -1819,6 +1847,7 @@ $payload = [
         'last_target' => $lastTarget,
         'managed_dvswitch_mode' => $managedDvSwitchMode,
         'managed_dvswitch_target' => $managedDvSwitchTarget,
+        'legacy_recovery_pending' => $legacyRecoveryPending,
         'pending_target' => $pendingTarget,
         'autoload_dvswitch' => $autoloadDvSwitch,
         'autoload_dvswitch_mode' => $autoloadDvSwitchMode,

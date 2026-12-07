@@ -28,11 +28,8 @@ private_node="YOUR_DVSWITCH_NODE"
 autoload_mode=transceive
 
 [control]
-# Local TLV control; TX host/port are used by legacy audio only.
+# Local acknowledged native control (loopback only).
 rx_port = 31103
-timeout_ms = 1000
-tx_host = 127.0.0.1
-tx_port = 31100
 
 [native_audio]
 enabled = true

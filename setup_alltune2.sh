@@ -1381,9 +1381,27 @@ require_idle_native_backends() {
             fail "Native backend still running. Disconnect DVSwitch and verify recovery before updating."
         fi
     done
-    for marker in "$RUN_DIR/alltune2-bmtd.state" "$RUN_DIR/alltune2-tgifd.state" "$RUN_DIR/alltune2-ipsc3d.state" /run/alltune2-m17-recovery.sha256; do
+    if [[ -e "$RUN_DIR/alltune2-bmtd.state" || -L "$RUN_DIR/alltune2-bmtd.state" ||
+          -e "$RUN_DIR/alltune2-tgifd.state" || -L "$RUN_DIR/alltune2-tgifd.state" ||
+          -e "$RUN_DIR/alltune2-ipsc3d.state" || -L "$RUN_DIR/alltune2-ipsc3d.state" ]]; then
+        /usr/bin/python3 "$BIN_DIR/alltune2-dmr-process.py" check-legacy-markers "$APP_DIR" || fail "Previous-release recovery marker remains. Complete recovery before setup."
+    fi
+    for marker in /run/alltune2-bmtd.state /run/alltune2-tgifd.state /run/alltune2-ipsc3d.state /run/alltune2-m17-recovery.sha256 /run/alltune2-m17-retune-handoff; do
         [[ ! -e "$marker" && ! -L "$marker" ]] || fail "Backend recovery record remains. Complete recovery before setup."
     done
+    # A failed legacy tune can leave a route even when the private link is absent.
+    # Never discard the shared cleanup obligation during maintenance.
+    if [[ -e "$RUN_DIR/alltune2-legacy-route.json" || -L "$RUN_DIR/alltune2-legacy-route.json" ]]; then
+        [[ -f "$RUN_DIR/alltune2-legacy-route.json" && ! -L "$RUN_DIR/alltune2-legacy-route.json" ]] || fail "Invalid shared legacy route record."
+        python3 - "$RUN_DIR/alltune2-legacy-route.json" <<'PY_LEGACY_IDLE' || fail "Legacy route cleanup pending or record invalid; complete Disconnect DVSwitch before setup."
+import json, sys
+with open(sys.argv[1], 'rb') as f:
+    data = f.read(2049)
+if len(data) > 2048: raise SystemExit(1)
+s = json.loads(data)
+if not isinstance(s, dict) or s != {'phase':'idle','mode':'','target':'','grace_until':0} or type(s['grace_until']) not in (int,float): raise SystemExit(1)
+PY_LEGACY_IDLE
+    fi
     # list-units succeeds with no rows for a fresh installation with no transient unit.
     state=$(systemctl list-units --all --full --plain --no-legend alltune2-m17d.service) || fail "Cannot observe M17 service state."
     if [[ -n "$state" ]]; then
@@ -1415,7 +1433,7 @@ PYNODEPAIR
         IFS=$'\t' read -r main private <<< "$nodes"
         if [[ "$main" =~ ^[0-9]+$ && "$private" =~ ^[0-9]+$ ]]; then
             source "$BIN_DIR/alltune2-private-link.sh"
-            [[ $(private_link_state "$ASTERISK_BIN" "$main" "$private") == absent ]] || fail "Private link present or unverified; disconnect DVSwitch first."
+            [[ $(private_link_state "$ASTERISK_BIN" "$main" "$private") == absent && $(private_link_state "$ASTERISK_BIN" "$private" "$main") == absent ]] || fail "Private link present or unverified; disconnect DVSwitch first."
         elif [[ "$main" != 'YOUR NODE' || "$private" != 'YOUR DVSWITCH NODE' ]]; then
             fail "Cannot verify private link with incomplete node settings; review config.ini before setup."
         fi
@@ -1463,6 +1481,8 @@ check_required_repo_files() {
         "$STATUS_CACHE_HELPER"
         "$STATUS_CACHE_REFRESH"
         "$BACKEND_CONFIG_MIGRATOR"
+        "$BIN_DIR/alltune2-native-config-check.py"
+        "$BIN_DIR/alltune2-native-control.py"
         "$BIN_DIR/alltune2-dmr-lifecycle.sh"
         "$BIN_DIR/alltune2-dmr-process.py"
         "$BIN_DIR/alltune2-private-link.sh"
@@ -1691,6 +1711,10 @@ set_permissions() {
 
     chmod 0755 "$BACKEND_CONFIG_MIGRATOR"
     chown root:root "$BACKEND_CONFIG_MIGRATOR"
+    chmod 0755 "$BIN_DIR/alltune2-native-config-check.py"
+    chown root:root "$BIN_DIR/alltune2-native-config-check.py"
+    chmod 0755 "$BIN_DIR/alltune2-native-control.py"
+    chown root:root "$BIN_DIR/alltune2-native-control.py"
 
     chmod 0664 "$FAVORITES_FILE"
     chown "$WEB_USER":"$WEB_GROUP" "$FAVORITES_FILE"
@@ -1811,13 +1835,25 @@ check_shell_syntax() {
     for library in alltune2-dmr-lifecycle.sh alltune2-private-link.sh alltune2-m17-recovery.sh; do
         bash -n "$BIN_DIR/$library" || fail "Shell syntax check failed: $BIN_DIR/$library"
     done
-    python3 - "$BACKEND_CONFIG_MIGRATOR" "$BIN_DIR/alltune2-dmr-process.py" <<'PYSYNTAX' || fail "Python helper syntax check failed."
+    python3 - "$BACKEND_CONFIG_MIGRATOR" "$BIN_DIR/alltune2-dmr-process.py" "$BIN_DIR/alltune2-native-config-check.py" "$BIN_DIR/alltune2-native-control.py" <<'PYSYNTAX' || fail "Python helper syntax check failed."
 import sys
 from pathlib import Path
 for name in sys.argv[1:]:
     compile(Path(name).read_bytes(), name, 'exec')
 PYSYNTAX
     log "Shell and Python syntax checks passed."
+}
+
+check_native_audio_configs_as_web_user() {
+    local spec kind live
+    local checker="$BIN_DIR/alltune2-native-config-check.py"
+    for spec in "bmtd|$BMTD_CONFIG_FILE" "tgifd|$TGIF_CONFIG_FILE" \
+        "m17d|$M17_CONFIG_FILE" "ipsc3d|$IPSC3_CONFIG_FILE"; do
+        IFS='|' read -r kind live <<<"$spec"
+        [[ -f "$live" && ! -L "$live" ]] || fail "Invalid $kind configuration path."
+        runuser -u "$WEB_USER" -- test -r "$live" || fail "$kind configuration unreadable by $WEB_USER. Check file ownership and directory access."
+        run_quiet_command "$kind audio configuration" runuser -u "$WEB_USER" -- /usr/bin/python3 "$checker" "$kind" "$live" || fail "$kind audio configuration validation failed."
+    done
 }
 
 check_status_cache_runtime() {
@@ -2023,7 +2059,7 @@ check_external_config_hints() {
         quiet_detail "DVSwitch.ini does not contain BMPassword. BM receive mode may not work."
     fi
 
-    quiet_detail "TGIFD reminder: if TGIF does not connect, review $TGIF_CONFIG_FILE and the Analog_Bridge identity/TLV settings."
+    quiet_detail "TGIFD reminder: if TGIF does not connect, review $TGIF_CONFIG_FILE and the configured native control/USRP settings."
 }
 
 
@@ -2719,6 +2755,20 @@ main() {
 
     step "Applying permissions and sudoers..."
     set_permissions
+    check_native_audio_configs_as_web_user
+    # Initialize a new record only under the existing API authority, after
+    # disconnected-state checks. Preserve existing verified idle records.
+    require_idle_native_backends
+    runuser -u "$WEB_USER" -- php -r '
+        require $argv[1];
+        $c = "App\\Support\\LifecycleAuthority";
+        if (!$c::acquire(0.0, $argv[2])) exit(1);
+        try {
+            $route = $c::legacyRoute();
+            if ($route === null && !$c::writeLegacyRoute("idle")) exit(1);
+            if ($route !== null && $route["phase"] !== "idle") exit(1);
+        } finally { $c::release(); }
+    ' "$APP_CODE_DIR/Support/LifecycleAuthority.php" "$RUN_DIR" || fail "Cannot initialize verified idle legacy route state."
     integration_snapshot_begin
     trap 'integration_exit $?' EXIT
     create_or_update_sudoers_files

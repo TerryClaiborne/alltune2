@@ -238,6 +238,50 @@ function wait_allstar_link_established(string $node, string $remoteNode, float $
     return false;
 }
 
+function direct_link_table(string $table): ?array
+{
+    $lines = array_values(array_filter(array_map('trim', preg_split('/\R/', $table) ?: []), static fn ($line) => $line !== ''));
+    if (count($lines) < 2 || preg_split('/\s+/', $lines[0]) !== ['NODE', 'PEER', 'RECONNECTS', 'DIRECTION', 'CONNECT', 'TIME', 'CONNECT', 'STATE'] ||
+        preg_split('/\s+/', $lines[1]) !== ['----', '----', '----------', '---------', '------------', '-------------']) return null;
+    $rows = [];
+    foreach (array_slice($lines, 2) as $line) {
+        $parts = preg_split('/\s+/', $line) ?: [];
+        $n = count($parts);
+        if (!valid_live_allstar_client_name($parts[0]) ||
+            ($n !== 6 && ($n !== 5 || !ctype_digit($parts[0]))) ||
+            !ctype_digit($parts[$n - 4]) || !in_array($parts[$n - 3], ['IN', 'OUT'], true) ||
+            !preg_match('/^[0-9]+:[0-9]+:[0-9]+:[0-9]+$/D', $parts[$n - 2]) ||
+            !in_array($parts[$n - 1], ['ESTABLISHED', 'CONNECTING', 'DISCONNECTING', 'DISCONNECTED'], true) ||
+            isset($rows[$parts[0]])) return null;
+        $rows[$parts[0]] = $parts[$n - 3];
+    }
+    return $rows;
+}
+
+function direct_outgoing_nodes(array $rows, array $tracked, string $private, bool $includeUntracked = true): array
+{
+    // Only actual numeric outbound peers, never the private node, named
+    // inbound clients or recursive network members. Keep tracked recency.
+    $eligible = [];
+    foreach ($includeUntracked ? array_merge($tracked, array_keys($rows)) : $tracked as $node) {
+        $node = (string) $node;
+        if ($node !== $private && ctype_digit($node) && ($rows[$node] ?? '') === 'OUT') $eligible[$node] = $node;
+    }
+    return array_values($eligible);
+}
+
+function wait_direct_link_absent(string $main, string $remote): bool
+{
+    $deadline = hrtime(true) + 4_000_000_000;
+    do {
+        $rows = direct_link_table(asterisk_cli("rpt lstats {$main}"));
+        if ($rows === null) return false;
+        if (!array_key_exists($remote, $rows)) return true;
+        if (hrtime(true) >= $deadline) return false;
+        pause_seconds(0.1);
+    } while (true);
+}
+
 function echolink_module_info(): string
 {
     return shell_run('/usr/bin/timeout 5 sudo /usr/sbin/asterisk -rx ' . escapeshellarg('module show like echolink'));
@@ -631,7 +675,9 @@ if (!isset($_SESSION['autoload_dvswitch'])) {
 if (!isset($_SESSION['autoload_dvswitch_mode'])) {
     $_SESSION['autoload_dvswitch_mode'] = 'transceive';
 }
-if (!isset($_SESSION['disconnect_before_connect'])) {
+if ($action === 'connect' && array_key_exists('disconnect_before_connect', $request)) {
+    $_SESSION['disconnect_before_connect'] = !empty($request['disconnect_before_connect']);
+} elseif (!isset($_SESSION['disconnect_before_connect'])) {
     $_SESSION['disconnect_before_connect'] = false;
 }
 
@@ -656,6 +702,10 @@ if (!in_array($action, ['connect', 'disconnect', 'disconnect_selected', 'disconn
 // (including Disconnect All). Keep the request-scoped authority until exit.
 if (!LifecycleAuthority::acquire(0.0)) {
     respond(['ok' => false, 'status_text' => 'ERROR: ANOTHER NODE TRANSITION IS IN PROGRESS'], 409);
+}
+if (in_array($action, ['disconnect', 'connect'], true) && array_key_exists('lifecycle_generation', $request) &&
+    (!is_string($request['lifecycle_generation']) || $request['lifecycle_generation'] !== LifecycleAuthority::current())) {
+    respond(['ok' => false, 'status_text' => 'ERROR: NODE STATE CHANGED; RETRY DISCONNECT'], 409);
 }
 if (!LifecycleAuthority::advance()) {
     respond(['ok' => false, 'status_text' => 'ERROR: LIFECYCLE GENERATION UNAVAILABLE'], 503);
@@ -768,7 +818,21 @@ if ($action === 'connect') {
     }
 
     if ($disconnectBeforeConnect) {
-        foreach (array_reverse(allstar_tracked_nodes_in_order($hasRealDvSwitchNode ? $dvSwitchNode : null)) as $node) {
+        $rows = direct_link_table(asterisk_cli("rpt lstats {$myNode}"));
+        if ($rows === null) {
+            respond(direct_payload('ERROR: DIRECT LINK STATE UNVERIFIED; DESTINATION NOT STARTED', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 503);
+        }
+        // Automatic cleanup is limited to earlier dashboard-tracked outbound links.
+        // Unlike explicit Disconnect, it must not take ownership of other links.
+        $removable = direct_outgoing_nodes($rows, allstar_tracked_nodes_in_order($hasRealDvSwitchNode ? $dvSwitchNode : null), $hasRealDvSwitchNode ? $dvSwitchNode : '', false);
+        if ($uiMode === 'ECHO') {
+            foreach ($echoDirections as $node => $direction) {
+                if ($direction === 'OUT' && !in_array((string) $node, $removable, true)) {
+                    respond(direct_payload('ERROR: UNTRACKED ECHOLINK LINK ACTIVE; USE ROW DISCONNECT', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
+                }
+            }
+        }
+        foreach (array_reverse($removable) as $node) {
             $node = trim((string) $node);
             if ($node === '') {
                 continue;
@@ -782,6 +846,9 @@ if ($action === 'connect') {
 
             asterisk_ilink_disconnect($myNode, $node);
             pause_seconds($isEchoLink ? 1.0 : 0.5);
+            if (!wait_direct_link_absent($myNode, $node)) {
+                respond(direct_payload('ERROR: PREVIOUS DIRECT LINK DISCONNECT UNVERIFIED; DESTINATION NOT STARTED', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 503);
+            }
             if ($isEchoLink && $echoDirection === 'OUT' && $uiMode !== 'ECHO') {
                 reset_echolink_module_if_confirmed_idle($myNode);
             }
@@ -790,6 +857,15 @@ if ($action === 'connect') {
     }
 
     if ($uiMode === 'ECHO') {
+        if ($disconnectBeforeConnect) {
+            // Do not reset the module if a different or newly arrived link
+            // remains. Keep the established protected reset/timing below.
+            $verifiedRows = direct_link_table(asterisk_cli("rpt lstats {$myNode}"));
+            if ($verifiedRows === null || array_filter(array_keys($verifiedRows),
+                    static fn ($node): bool => preg_match('/^3\d{6}$/', (string) $node) === 1) !== []) {
+                respond(direct_payload('ERROR: ECHOLINK RELEASE UNVERIFIED; DESTINATION NOT STARTED', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
+            }
+        }
         asterisk_reset_echolink_module();
         echolink_ensure_module_loaded();
     }
@@ -920,6 +996,9 @@ if ($action === 'disconnect_selected') {
     }
     asterisk_ilink_disconnect($myNode, $selectedNode);
     pause_seconds(1.0);
+    if (!wait_direct_link_absent($myNode, $selectedNode)) {
+        respond(direct_payload('ERROR: DIRECT LINK DISCONNECT UNVERIFIED', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 503);
+    }
     if ($selectedUiMode === 'ECHO' && $selectedEchoDirection === 'OUT' && $remainingEchoNodes === []) {
         reset_echolink_module_if_confirmed_idle($myNode);
     }
@@ -929,15 +1008,20 @@ if ($action === 'disconnect_selected') {
     respond(direct_payload($_SESSION['last_status'], $hasRealDvSwitchNode ? $dvSwitchNode : ''));
 }
 
-$trackedNode = last_tracked_allstar_node($hasRealDvSwitchNode ? $dvSwitchNode : null);
+$rows = direct_link_table(asterisk_cli("rpt lstats {$myNode}"));
+if ($rows === null) {
+    respond(direct_payload('ERROR: DIRECT LINK STATE UNVERIFIED', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 503);
+}
+$outgoing = direct_outgoing_nodes($rows, allstar_tracked_nodes_in_order($hasRealDvSwitchNode ? $dvSwitchNode : null), $hasRealDvSwitchNode ? $dvSwitchNode : '');
+$trackedNode = $outgoing === [] ? '' : (string) end($outgoing);
 if ($trackedNode === '') {
     if (live_iax_rpt_channels($myNode) !== []) {
         $_SESSION['last_status'] = 'ERROR: TRUE IAX CLIENT - USE ROW DISCONNECT';
         respond(direct_payload($_SESSION['last_status'], $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
     }
 
-    $_SESSION['last_status'] = 'ERROR: NO DIRECT ALLSTAR NODE TRACKED';
-    respond(direct_payload($_SESSION['last_status'], $hasRealDvSwitchNode ? $dvSwitchNode : ''), 409);
+    $_SESSION['last_status'] = $rows === [] ? 'IDLE - NO CONNECTIONS' : 'ERROR: NO OUTBOUND DIRECT NODE; USE ROW DISCONNECT';
+    respond(direct_payload($_SESSION['last_status'], $hasRealDvSwitchNode ? $dvSwitchNode : ''), $rows === [] ? 200 : 409);
 }
 
 $trackedUiMode = tracked_allstar_ui_mode($trackedNode);
@@ -954,6 +1038,9 @@ if ($trackedUiMode === 'ECHO' || preg_match('/^3\d{6}$/', $trackedNode) === 1) {
 }
 asterisk_ilink_disconnect($myNode, $trackedNode);
 pause_seconds(1.0);
+if (!wait_direct_link_absent($myNode, $trackedNode)) {
+    respond(direct_payload('ERROR: DIRECT LINK DISCONNECT UNVERIFIED', $hasRealDvSwitchNode ? $dvSwitchNode : ''), 503);
+}
 if ($trackedUiMode === 'ECHO' && $trackedEchoDirection === 'OUT' && $remainingEchoNodes === []) {
     reset_echolink_module_if_confirmed_idle($myNode);
 }

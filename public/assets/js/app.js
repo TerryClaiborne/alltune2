@@ -1194,10 +1194,10 @@
             return true;
         }
 
+        // The main Disconnect is routed by connect.php's verified runtime
+        // ownership, not the selected network or the connection checkbox.
         if (action === 'disconnect') {
-            const selectedMode = normalizeMode(currentSelectedMode());
-            const directSelected = selectedMode === 'ASL' || selectedMode === 'ECHO';
-            return directSelected && currentDirectConnectedNodeCount() > 0;
+            return false;
         }
 
         return false;
@@ -1381,7 +1381,9 @@
         state.lastAllstarPayload = allstar;
 
         if (allstar?.connected_nodes_count !== undefined) {
-            const count = Number(allstar.connected_nodes_count) || 0;
+            const raw = Array.isArray(allstar.connected_nodes) ? allstar.connected_nodes : [];
+            const collapsed = collapsePrivateLinkRows(raw, configuredDvSwitchNodeFromDom());
+            const count = Math.max(0, (Number(allstar.connected_nodes_count) || 0) - (raw.length - collapsed.length));
             setStatusCardText(
                 els.statusAllstar,
                 count > 0 ? `Connected: ${count}` : 'No links',
@@ -2492,11 +2494,11 @@
     }
 
     function shouldEnableDisconnectButton(statusText) {
-        if (currentDirectConnectedNodeCount() > 0) {
+        if (currentDirectConnectedNodeCount() > 0 || nativeRecoveryLooksPending(statusText)) {
             return true;
         }
 
-        return managedNetworkLooksDisconnectable(statusText);
+        return managedNetworkLooksDisconnectable(statusText) || currentDvSwitchActive();
     }
 
     function shouldEnableDisconnectAllButton(statusText) {
@@ -2514,7 +2516,12 @@
         return hasAllstar || hasDvSwitch;
     }
 
+    function nativeRecoveryLooksPending(statusText) {
+        return /NATIVE RECOVERY PENDING/i.test(String(statusText || ''));
+    }
+
     function shouldEnableDisconnectDvSwitchButton(statusText) {
+        if (nativeRecoveryLooksPending(statusText)) return true;
         const hasDvSwitch = currentDvSwitchActive();
 
         if (isWaitingStatus(statusText) || isConnectedStatus(statusText)) {
@@ -2678,8 +2685,8 @@
             },
             M17: {
                 name: 'M17',
-                target: 'an M17 reflector/module',
-                extra: '',
+                target: 'an M17 reflector/module such as M17-432 H, or M17-M17# for the Parrot test',
+                extra: ' Parrot uses module Z internally and the special #PARROT destination; module Z itself is not the parrot. With Transceive, audio is exchanged with the private DVSwitch link. Local Monitor receives from that link without transmitting to it. Other connected links retain their own selected modes.',
                 disconnect: 'Disconnect stops the current M17 connection.',
             },
             IPSC3: {
@@ -2690,9 +2697,6 @@
             },
         };
 
-        if (mode === 'M17') {
-            return 'M17 is a one-step connection supporting Transceive or Local Monitor. Choose the desired link mode before connecting. Enter an M17 reflector/module such as M17-432 H, or enter M17-M17# for the M17-M17 Parrot test. Parrot uses module Z internally and the special #PARROT destination; module Z itself is not the parrot. Load a target from Saved Favorites or press Connect. To change the target, enter or load the new one and press Connect again. You may also add AllStarLink or EchoLink connections while M17 is active. With Transceive, audio is exchanged with the private DVSwitch link. Local Monitor receives from that link without transmitting to it. Other connected links retain their own selected modes. Disconnect stops the current M17 connection.';
-        }
 
         if (managedModes[mode]) {
             const info = managedModes[mode];
@@ -2700,7 +2704,7 @@
                 ? `With Disconnect Before Connect on, ${info.name} still uses the normal managed-network handoff and leaves direct AllStarLink and EchoLink connections alone. The checkbox takes effect when the next connection is AllStarLink or EchoLink.`
                 : `With Disconnect Before Connect off, ${info.name} can stay connected while you add direct AllStarLink nodes or one dashboard-started EchoLink link.`;
 
-            return `${info.name} is a one-step connect. Enter ${info.target}, or load one from Saved Favorites. Choose Transceive or Local Monitor, and press Connect once. Wait for Live Status to confirm the connection. To change the target, enter or load the new one and press Connect again.${info.extra} In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor on the private node to change how it is linked. ${info.disconnect} Disconnect DVSwitch stops the managed network and removes its private-node link while leaving direct AllStarLink and EchoLink connections alone. ${disconnectBeforeText}`;
+            return `${info.name} is a one-step connect. Enter ${info.target}, or load one from Saved Favorites. Choose Transceive or Local Monitor, and press Connect once. Wait for Live Status to confirm the connection. To change the target, enter or load the new one and press Connect again.${info.extra} In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor on the private node to change how it is linked. ${info.disconnect} Once the managed/private path is disconnected, each further main Disconnect removes one outbound direct node, regardless of the checkbox. Disconnect DVSwitch stops the managed network and removes its private-node link while leaving direct AllStarLink and EchoLink connections alone. ${disconnectBeforeText}`;
         }
 
         if (mode === 'ASL') {
@@ -2708,7 +2712,7 @@
                 ? 'With Disconnect Before Connect on, the private node and earlier dashboard-started direct links are removed first. True IAX, Web Transceiver, and named app_rpt/IAX clients stay connected and use their own row Disconnect.'
                 : 'With Disconnect Before Connect off, the private node and existing direct links stay connected, and more AllStarLink nodes can be added.';
 
-            return `AllStarLink: enter a node number or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect. In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor to change that exact node, or use its row Disconnect. The main Disconnect removes the most recent dashboard-started direct node. Disconnect DVSwitch clears the managed network/private-node path but leaves direct nodes alone; ${disconnectBeforeText}`;
+            return `AllStarLink: enter a node number or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect. In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor to change that exact node, or use its row Disconnect. The main Disconnect removes the managed/private connection first, then an outbound direct node one at a time. Disconnect DVSwitch clears the managed network/private-node path but leaves direct nodes alone; ${disconnectBeforeText}`;
         }
 
         if (mode === 'ECHO') {
@@ -2958,6 +2962,33 @@
         return value.includes('monitor') ? 'local_monitor' : (value.includes('transceive') ? 'transceive' : '');
     }
 
+    // A managed private link is one logical connection even while app_rpt
+    // exposes its old and replacement direct rows. Never merge IAX clients or
+    // unrelated nodes, and never use a duplicate snapshot to confirm a mode.
+    function collapsePrivateLinkRows(links, privateNode, requestedMode = '') {
+        if (!/^\d+$/.test(privateNode)) return links;
+        const result = [];
+        let index = -1;
+        for (const link of links) {
+            const node = String(link?.node ?? link?.target ?? '').trim();
+            const type = String(link?.connection_type ?? link?.type ?? '').trim().toLowerCase();
+            if (node !== privateNode || !link?.is_live || type !== 'node') {
+                result.push(link);
+                continue;
+            }
+            if (index < 0) {
+                index = result.length;
+                result.push(link);
+                continue;
+            }
+            const existing = result[index];
+            const chosen = requestedMode !== '' && connectedLinkMode(link) === requestedMode
+                && connectedLinkMode(existing) !== requestedMode ? link : existing;
+            result[index] = { ...chosen, privateModeAmbiguous: true };
+        }
+        return result;
+    }
+
     function syncControlCenterToConfirmedDirectLink(node, kind, linkMode) {
         const uiMode = kind === 'echo' ? 'ECHO' : (kind === 'asl' ? 'ASL' : '');
         if (uiMode === '') {
@@ -2999,7 +3030,9 @@
                 state.pendingModeSwitches.delete(node);
                 pending = null;
                 holdActionStatus('ERROR: MODE SWITCH WAS NOT CONFIRMED');
-            } else if (currentMode === pending.mode) {
+            } else if (currentMode === pending.mode
+                && !link?.privateModeAmbiguous
+                && (pending.kind !== 'dvswitch' || (kind === 'dvswitch' && pending.serverConfirmed === true))) {
                 /*
                  * Private-node and EchoLink mode changes intentionally tear the
                  * row down and rebuild it. Require the requested live mode to
@@ -3021,6 +3054,9 @@
             }
         }
 
+        if (link?.privateModeAmbiguous) {
+            return '<span class="connected-node-mode connected-node-mode-pending">Switching...</span>';
+        }
         if (kind === '') {
             return `<span class="connected-node-mode">${escapeHtml(label)}</span>`;
         }
@@ -3047,10 +3083,12 @@
         }
 
         const force = !!options.force;
-        const rawLinks = Array.isArray(allstarPayload?.connected_nodes)
-            ? allstarPayload.connected_nodes
-            : [];
         const dvswitchNode = configuredDvSwitchNodeFromDom();
+        const rawLinks = collapsePrivateLinkRows(
+            Array.isArray(allstarPayload?.connected_nodes) ? allstarPayload.connected_nodes : [],
+            dvswitchNode,
+            state.pendingModeSwitches.get(dvswitchNode)?.mode || ''
+        );
 
         /*
          * app_rpt can briefly expose both the old and replacement live row for
@@ -3068,7 +3106,7 @@
             const rawNode = String(link?.node ?? link?.target ?? '').trim();
             const pending = rawNode !== '' ? state.pendingModeSwitches.get(rawNode) : null;
 
-            if (!pending || !/^\d+$/.test(rawNode)) {
+            if (!pending || rawNode === dvswitchNode || !/^\d+$/.test(rawNode)) {
                 displaySourceLinks.push(link);
                 return;
             }
@@ -3133,6 +3171,7 @@
                 live: !!link?.is_live,
                 pending: pendingDisconnectActive(pendingKey),
                 pendingMode: state.pendingModeSwitches.get(rawNode)?.mode || '',
+                privateModeAmbiguous: !!link.privateModeAmbiguous,
                 privateMode: rawNode === dvswitchNode
                     ? `${state.activeManagedDvSwitchMode}:${state.activeManagedDvSwitchTarget}`
                     : '',
@@ -4100,7 +4139,7 @@
             disconnect_before_connect: els.disconnectBeforeConnectCheckbox.checked ? 1 : 0,
             ...extraPayload,
         };
-        const useDirectEndpoint = shouldUseDirectEndpoint(action, payload);
+        let useDirectEndpoint = shouldUseDirectEndpoint(action, payload);
         const endpoint = useDirectEndpoint ? state.endpoints.direct : state.endpoints.connect;
 
         let busyReleasedEarly = false;
@@ -4111,20 +4150,36 @@
             // Direct Disconnect Before Connect must remove the private DVSwitch link too.
             if (action === 'connect' && useDirectEndpoint && !!payload.disconnect_before_connect && readConfigAvailability().hasRealDvSwitchNode) {
                 markAudioSettleWindow(state.lastRequestedUiMode === 'ECHO' ? 6500 : 3000);
-                await requestJson(state.endpoints.connect, {
+                const released = await requestJson(state.endpoints.connect, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ action: 'disconnect_dvswitch', action_type: 'disconnect_dvswitch' }),
+                    body: JSON.stringify({ action: 'disconnect_dvswitch', action_type: 'disconnect_dvswitch', disconnect_before_connect: payload.disconnect_before_connect }),
                 });
+                if (released.ok !== true || typeof released.lifecycle_generation !== 'string') {
+                    throw Object.assign(new Error('Private release not verified'), { payload: { status_text: 'ERROR: PRIVATE AUDIO RELEASE UNVERIFIED; DESTINATION NOT STARTED' } });
+                }
+                payload.lifecycle_generation = released.lifecycle_generation;
             }
 
-            const responsePayload = await requestJson(endpoint, {
+            let responsePayload = await requestJson(endpoint, {
                 method: 'POST',
                 headers: {
                     'Content-Type': 'application/json',
                 },
                 body: JSON.stringify(payload),
             });
+
+            if (action === 'disconnect' && responsePayload.direct_disconnect_required === true) {
+                if (typeof responsePayload.lifecycle_generation !== 'string') {
+                    throw Object.assign(new Error('Missing lifecycle generation'), { payload: { status_text: 'ERROR: DIRECT DISCONNECT AUTHORITY UNAVAILABLE' } });
+                }
+                responsePayload = await requestJson(state.endpoints.direct, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ ...payload, lifecycle_generation: responsePayload.lifecycle_generation }),
+                });
+                useDirectEndpoint = true;
+            }
 
             if (
                 state.lastRequestedUiMode === 'ECHO' &&
@@ -4350,6 +4405,7 @@
             mode: requestedMode,
             expiresAt: Date.now() + 30000,
             confirmedAt: 0,
+            serverConfirmed: kind !== 'dvswitch',
         });
         renderAllstarLinks(state.lastAllstarPayload, { force: true });
 
@@ -4365,8 +4421,21 @@
             clearActionStatusHold();
             setSystemStatus(statusText);
             updateActivityValue('Current Status', statusText);
-            if (kind === 'dvswitch' && els.autoloadModeSelect) {
-                els.autoloadModeSelect.value = normalizeAutoloadMode(payload.autoload_dvswitch_mode);
+            if (kind === 'dvswitch') {
+                // A stale status response cannot release the pending pill before
+                // the authoritative mode-change request itself succeeds.
+                if (payload.ok !== true || payload.dvswitch_active_mode !== requestedMode
+                    || payload.autoload_dvswitch_mode !== requestedMode) {
+                    throw new Error('Private node mode not confirmed');
+                }
+                const pending = state.pendingModeSwitches.get(node);
+                if (pending) {
+                    pending.serverConfirmed = true;
+                    pending.confirmedAt = 0;
+                }
+                if (els.autoloadModeSelect) {
+                    els.autoloadModeSelect.value = normalizeAutoloadMode(requestedMode);
+                }
             }
             if (kind === 'echo') {
                 markDirectStatusCorrectionHold(4500);
@@ -4381,6 +4450,7 @@
                 ? loginRequiredMessage()
                 : (error?.payload?.status_text || error?.payload?.status || 'ERROR: MODE SWITCH FAILED');
             holdActionStatus(message);
+            if (kind === 'dvswitch') refreshStatusSoonAfterAction();
         } finally {
             setBusy(false);
         }

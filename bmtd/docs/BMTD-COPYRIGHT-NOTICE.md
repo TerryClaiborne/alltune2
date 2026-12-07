@@ -10,7 +10,7 @@ BMTD replaces the older STFU-based BrandMeister backend in AllTune2. It is inten
 bmtd/
 ```
 
-The BMTD implementation includes the BrandMeister network client, Rewind protocol handling, TLV / Analog_Bridge audio bridge logic, helper script integration, runtime status handling, configuration examples, and AllTune2 installer support needed to make BrandMeister work from the AllTune2 web interface.
+The BMTD implementation includes the BrandMeister network client, Rewind protocol handling, native USRP audio and acknowledged local control, helper script integration, runtime status handling, configuration examples, and AllTune2 installer support needed to make BrandMeister work from the AllTune2 web interface.
 
 ## Copyright
 
@@ -24,7 +24,7 @@ This notice documents that the BMTD implementation and the AllTune2 BrandMeister
 
 ## Project Scope
 
-BMTD is designed for AllTune2 and DVSwitch-style systems using Analog_Bridge / TLV audio handling.
+BMTD is designed for AllTune2 and DVSwitch-style systems using native USRP audio handling and managed restoration of the existing DVSwitch audio path.
 
 The goal of BMTD is to provide:
 

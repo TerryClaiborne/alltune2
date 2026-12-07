@@ -95,8 +95,8 @@ def set_if_missing(section,key,value):
 # Migrate recognized aliases before inserting defaults. Canonical values win.
 # Unknown legacy settings remain intact: their purpose cannot be inferred from a name.
 if kind in {'bmtd','tgifd','ipsc3d'}:
-    aliases=[('tlv',key,'control',key) for key in ('rx_port','timeout_ms','tx_host','tx_port')]
-    if kind!='bmtd': aliases.append(('tlv','inbound_slot','control','inbound_slot'))
+    aliases=[('tlv','rx_port','control','rx_port')]
+    if kind=='tgifd': aliases.append(('tlv','inbound_slot','control','inbound_slot'))
 else:
     aliases=[('usrp','host','native_audio','usrp_host'),
              ('usrp','listen_port','native_audio','usrp_listen_port'),
@@ -111,6 +111,19 @@ for source in {a[0] for a in aliases}:
     cfg=current_values()
     if oldcfg.has_section(source) and cfg.has_section(source) and not list(cfg[source]):
         remove_section(source)
+
+# The three native-only daemons no longer use these legacy audio/control
+# transport keys. The installer preserves the original private INIs before
+# invoking migration. Do not discard unrelated or unknown settings.
+if kind in {'bmtd','tgifd','ipsc3d'}:
+    obsolete = ('timeout_ms','tx_host','tx_port') + (('inbound_slot',) if kind!='tgifd' else ())
+    for section in ('control','tlv'):
+        for key in obsolete: remove_key(section,key)
+    cfg=current_values()
+    if cfg.has_section('tlv'):
+        if list(cfg['tlv']):
+            raise SystemExit('Unrecognized legacy native transport settings; review required before migration.')
+        remove_section('tlv')
 
 # Keep supported advanced settings (runtime.ready_file, private_node service/bin)
 # and unknown keys. Do not silently reset custom paths, credentials or gains.

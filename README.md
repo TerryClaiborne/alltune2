@@ -2,7 +2,7 @@
 
 ### One dashboard for AllStarLink 3 and your digital networks
 
-AllTune2 is a browser-based radio control center for **Debian 13 (ASL3)** on **ARM64/aarch64** (including compatible Raspberry Pi systems) and **AMD64/x86_64**. It lets you manage BrandMeister, TGIF, M17, IPSC3, YSF, D-Star, P25, NXDN, AllStarLink, and EchoLink from one place, with saved Favorites, Live Status, spoken audio alerts, and Local Monitor / Transceive controls.
+AllTune2 is a browser-based radio control center for **Debian 13 (ASL3)** on **ARM64/aarch64** (including compatible Raspberry Pi systems) and **AMD64/x86_64**. It lets you manage BrandMeister, TGIF, M17, IPSC3, YSF, D-Star, P25, NXDN, AllStarLink, and EchoLink from one place, with saved Favorites, Live Status, spoken audio alerts, and Local Monitor / Transceive controls. Native network connections, talkgroup changes and switching between networks have been streamlined for more responsive operation.
 
 **AllTune2 does not replace AllStarLink, Asterisk, or your existing DVSwitch installation.** BrandMeister uses the native **BMTD** backend, TGIF uses the native **TGIFD** backend, M17 uses the native **M17D** backend, and IPSC3 uses the native **IPSC3D** backend. **BMTD, TGIFD, and IPSC3D use the native vocoder/audio path and do not use MMDVM_Bridge, Analog_Bridge, or md380-emu for their DMR audio.** YSF, D-Star, P25, and NXDN still depend on your already-working DVSwitch / MMDVM_Bridge setup.
 
@@ -39,11 +39,15 @@ After setup, review and edit the live configuration files listed below before co
 
 ## Updating an Existing Installation
 
+Disconnect from active networks before updating.
+
 ```bash
 cd /var/www/html/alltune2
 sudo git pull origin main
 sudo ./setup_alltune2.sh
 ```
+
+After updating, refresh your browser with Ctrl+F5.
 
 ## Apache Logging After ASL3 Updates
 
@@ -100,6 +104,10 @@ Enable D-Star, P25, or NXDN only after those modes already work on your base sys
 
 BMTD, TGIFD, and IPSC3D use the native vocoder/audio path. They do **not** use MMDVM_Bridge, Analog_Bridge, or md380-emu for DMR audio. M17D also uses its own native audio configuration.
 
+The three native DMR backends use an acknowledged, loopback-only local control protocol and direct USRP audio. They no longer implement the old TLV control or audio fallback. The existing DVSwitch infrastructure remains necessary for legacy digital modes; its configuration is not changed by this migration. During setup, the backend INI migrator preserves the control receive port, TGIF transmit slot, identities, credentials and audio settings, and backs up private INIs before removing recognized obsolete transport keys. Unknown legacy options require review rather than silent deletion.
+
+Disconnect the active network before changing gain or AGC values, then reconnect to load the new settings. Supported gain/AGC edits do not invalidate M17 audio recovery; invalid values are rejected before a new connection takes over the audio path. The read-only compatibility records in the application's `run` directory are for status consumers such as DVSwitch Cockpit, not authority to manipulate services or private links.
+
 The supplied `[native_audio]` gain and AGC values are tested baseline defaults, not universal values for every installation. Different radios, AllStar audio levels, interfaces, and local systems may need different `rx_gain` or `tx_gain` values. AGC is enabled by default to reduce large talker-to-talker level differences.
 
 ### 2. BrandMeister — `bmtd.ini`
@@ -119,7 +127,7 @@ Change only the station-specific values. Do not remove other sections from the s
 | `[private_node]` | `mynode` | Must match `MYNODE` in `config.ini` |
 | `[private_node]` | `private_node` | Must match `DVSWITCH_NODE` in `config.ini` |
 | `[private_node]` | `autoload_mode` | Normally `transceive` |
-| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `enabled` | Native audio is required; keep this setting `true` |
 | `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
 | `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
 | `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
@@ -188,7 +196,7 @@ Change only the station-specific values. Preserve the remaining sections.
 | `[tgif]` | `options` | Matching reflector string, e.g. `StartRef=9990;RelinkTime=60` |
 | `[private_node]` | `mynode` / `private_node` | Must match `config.ini` |
 | `[private_node]` | `autoload_mode` | Normally `transceive` |
-| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `enabled` | Native audio is required; keep this setting `true` |
 | `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
 | `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
 | `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
@@ -252,7 +260,7 @@ The installer creates this file from the supplied example when it is missing and
 | `[identity]` | `callsign` | Your callsign |
 | `[private_node]` | `mynode` | Must match `MYNODE` in `config.ini` |
 | `[private_node]` | `private_node` | Must match `DVSWITCH_NODE` in `config.ini` |
-| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `enabled` | Native audio is required; keep this setting `true` |
 | `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
 | `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
 | `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
@@ -343,7 +351,7 @@ The installer creates this file from the supplied example when it is missing and
 | `[behavior]` | `rx_idle_end_ms` | Failsafe RX timeout when a stream disappears without a normal end; supplied default is `1800` ms |
 | `[private_node]` | `mynode` / `private_node` | Must match `config.ini` |
 | `[private_node]` | `autoload_mode` | Normally `transceive` |
-| `[native_audio]` | `enabled` | Enable the native audio path; supplied default is `true` |
+| `[native_audio]` | `enabled` | Native audio is required; keep this setting `true` |
 | `[native_audio]` | `usrp_host` | Normally `127.0.0.1` |
 | `[native_audio]` | `usrp_listen_port` / `usrp_send_port` | Normally `34001` / `32001` |
 | `[native_audio]` | `rx_gain` | Receive level baseline; adjust for your system |
@@ -473,7 +481,7 @@ In **Live Status → Connected Nodes**, click the **Transceive** or **Local Moni
 
 **AllStarLink mode-change compatibility:** Some remote AllStarLink nodes or reflectors may not accept a live Transceive / Local Monitor mode change and may drop or temporarily refuse the connection. If this occurs, AllTune2 reports the failure and clears stale local tracking so a new connection can be attempted. This behavior is controlled by the remote node/reflector and may not occur on other nodes.
 
-**Disconnect DVSwitch** removes the private digital-audio link without restarting Asterisk. **Disconnect All** performs a broader reset and restarts Asterisk.
+**Disconnect** stops the managed network first; subsequent presses disconnect one outbound direct node at a time. **Disconnect DVSwitch** stops the managed network and removes its private link while preserving direct AllStarLink and EchoLink connections. **Disconnect Before Connect** removes the managed/private path and previous dashboard-started direct links when connecting to AllStarLink or EchoLink; with it off, existing connections can remain. **Disconnect All** performs a broader reset and restarts Asterisk.
 
 Spoken browser alerts announce supported connect and disconnect events. When the standalone AllStar View application is installed, a navigation button appears.
 

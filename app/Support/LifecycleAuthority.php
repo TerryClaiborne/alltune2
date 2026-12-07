@@ -104,6 +104,105 @@ final class LifecycleAuthority
         }
     }
 
+    /** The legacy gateway has one physical route, not one route per browser.
+     * Missing is a pre-upgrade state; malformed is never treated as idle.
+     */
+    public static function readLegacyRoute(string $directory): ?array
+    {
+        $path = $directory . '/alltune2-legacy-route.json';
+        clearstatcache(true, $path);
+        if (is_link($path)) throw new \RuntimeException('Invalid legacy route record');
+        if (!file_exists($path)) return null;
+        if (!is_file($path) || filesize($path) > 2048) throw new \RuntimeException('Invalid legacy route record');
+        $raw = @file_get_contents($path);
+        $state = is_string($raw) ? json_decode($raw, true) : null;
+        if (!self::validLegacyRoute($state)) throw new \RuntimeException('Invalid legacy route record');
+        return $state;
+    }
+
+    private static function validLegacyRoute(mixed $state): bool
+    {
+        if (!is_array($state) || count($state) !== 4 ||
+            !in_array($state['phase'] ?? null, ['idle', 'pending', 'active'], true) ||
+            !is_string($state['mode'] ?? null) || !is_string($state['target'] ?? null) ||
+            strlen($state['target']) > 256 || preg_match('/[\x00-\x1f\x7f]/', $state['target']) !== 0 ||
+            (!is_float($state['grace_until'] ?? null) && !is_int($state['grace_until'] ?? null)) ||
+            !is_finite((float) $state['grace_until']) || $state['grace_until'] < 0) return false;
+        if ($state['phase'] === 'idle') return $state['mode'] === '' && $state['target'] === '' && $state['grace_until'] == 0;
+        return in_array($state['mode'], ['YSF', 'DSTAR', 'P25', 'NXDN'], true) &&
+            ($state['phase'] === 'pending' || $state['target'] !== '');
+    }
+
+    public static function legacyRoute(): ?array
+    {
+        if (!is_resource(self::$handle) || self::$directory === null) throw new \LogicException('Lifecycle authority required');
+        return self::readLegacyRoute(self::$directory);
+    }
+
+    public static function writeLegacyRoute(string $phase, string $mode = '', string $target = '', float $graceUntil = 0): bool
+    {
+        if (!is_resource(self::$handle) || self::$directory === null) throw new \LogicException('Lifecycle authority required');
+        $state = ['phase' => $phase, 'mode' => $mode, 'target' => $target, 'grace_until' => $graceUntil];
+        if (!self::validLegacyRoute($state)) return false;
+        // Refuse to overwrite a corrupt record. Require explicit maintenance.
+        self::readLegacyRoute(self::$directory);
+        $data = json_encode($state, JSON_UNESCAPED_SLASHES);
+        if (!is_string($data)) return false;
+        $data .= "\n";
+        $temporary = @tempnam(self::$directory, '.legacy-route-');
+        if ($temporary === false) return false;
+        try {
+            return dirname($temporary) === self::$directory &&
+                @file_put_contents($temporary, $data) === strlen($data) &&
+                @chmod($temporary, 0660) &&
+                @rename($temporary, self::$directory . '/alltune2-legacy-route.json');
+        } finally {
+            if (is_file($temporary)) @unlink($temporary);
+        }
+    }
+
+    /** Overlay shared route identity; keep browser preferences and unrelated direct links. */
+    public static function overlayLegacyRoute(array $session, ?array $route): array
+    {
+        if ($route === null) return $session;
+        $legacy = ['YSF', 'DSTAR', 'P25', 'NXDN'];
+        $oldLast = in_array($session['last_mode'] ?? '', $legacy, true);
+        $oldManaged = in_array($session['managed_dvswitch_mode'] ?? '', $legacy, true);
+        $oldPending = isset($session['legacy_cleanup_pending']);
+        unset($session['legacy_cleanup_pending']);
+        if ($oldLast) unset($session['last_mode'], $session['last_target'], $session['pending_target'], $session['last_status']);
+        if ($oldManaged) unset($session['managed_dvswitch_mode'], $session['managed_dvswitch_target']);
+        if ($route['phase'] === 'idle') {
+            if ($oldLast || $oldManaged || $oldPending) unset($session['dvswitch_autoloaded'], $session['dvswitch_active_mode']);
+            return $session;
+        }
+        // A real native owner is independently observed by the API. These are
+        // only stale display/target hints from another browser's past session.
+        unset($session['managed_dvswitch_mode'], $session['managed_dvswitch_target'],
+            $session['dmr_network'], $session['dmr_ready'], $session['dmr_active_network'],
+            $session['dmr_active_target'], $session['pending_tg']);
+        if (in_array($session['last_mode'] ?? '', ['BM', 'TGIF', 'IPSC3', 'M17'], true))
+            unset($session['last_mode'], $session['last_target'], $session['pending_target']);
+        $session['private_node_grace_until'] = max((float) ($session['private_node_grace_until'] ?? 0), (float) $route['grace_until']);
+        if ($route['phase'] === 'pending') {
+            $session['legacy_cleanup_pending'] = $route['mode'];
+            $session['last_status'] = 'ERROR: LEGACY DIGITAL RECOVERY PENDING';
+            unset($session['dvswitch_autoloaded'], $session['dvswitch_active_mode']);
+        } else {
+            $session['managed_dvswitch_mode'] = $route['mode'];
+            $session['managed_dvswitch_target'] = $route['target'];
+            $session['dvswitch_autoloaded'] = true;
+            if (!in_array($session['last_mode'] ?? '', ['ASL', 'ECHO'], true)) {
+                $session['last_mode'] = $route['mode'];
+                $session['last_target'] = $route['target'];
+                $session['pending_target'] = $route['target'];
+                $label = $route['mode'] === 'DSTAR' ? 'D-STAR' : $route['mode'];
+                $session['last_status'] = 'CONNECTED: ' . $label . ' TARGET ' . $route['target'];
+            }
+        }
+        return $session;
+    }
+
     /** Observe only a stable, non-transitioning generation. No slow work under a read lock. */
     public static function observe(?string $directory = null): ?string
     {

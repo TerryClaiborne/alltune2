@@ -24,6 +24,8 @@
 |   |-- alltune2-dmr-lifecycle.sh
 |   |-- alltune2-dmr-process.py
 |   |-- alltune2-m17-recovery.sh
+|   |-- alltune2-native-config-check.py
+|   |-- alltune2-native-control.py
 |   |-- alltune2-private-link.sh
 |   `-- alltune2-status-cache-refresh.php
 |-- bmtd
