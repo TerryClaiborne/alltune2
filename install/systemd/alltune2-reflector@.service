@@ -1,0 +1,21 @@
+[Unit]
+Description=AllTune2 native reflector controller (%i)
+After=network.target asterisk.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=root
+Group=root
+RuntimeDirectory=alltune2-%i
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 -I -B /var/www/html/alltune2/bin/alltune2-reflector-lifecycle.py %i
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=150s
+TimeoutStopSec=150s
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

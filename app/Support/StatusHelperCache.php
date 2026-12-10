@@ -3,14 +3,15 @@ declare(strict_types=1);
 
 namespace App\Support;
 
+require_once __DIR__ . '/DeploymentContext.php';
+
 final class StatusHelperCache
 {
     private const KEYS = ['bm', 'tgif', 'm17', 'ipsc3'];
 
     public static function directory(): string
     {
-        $override = trim((string) getenv('ALLTUNE2_STATUS_CACHE_DIR'));
-        return $override !== '' ? $override : dirname(__DIR__, 2) . '/run/status-cache';
+        return DeploymentContext::hardwareRoot() . '/run/status-cache';
     }
 
     public static function path(string $key): string
@@ -221,7 +222,7 @@ final class StatusHelperCache
             if ($candidate === '') {
                 return;
             }
-            $worker = dirname(__DIR__, 2) . '/bin/alltune2-status-cache-refresh.php';
+            $worker = DeploymentContext::hardwareRoot() . '/bin/alltune2-status-cache-refresh.php';
             if (!is_file($worker) || !@touch($launchStamp)) {
                 return;
             }

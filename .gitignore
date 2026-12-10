@@ -63,3 +63,19 @@ ipsc3/config/ipsc3d.ini
 
 # M17D private runtime configuration
 m17d/config/m17d.ini
+
+# Private native reflector configuration and local host lists
+/p25d/config/*.ini
+/nxdnd/config/*.ini
+/ysfd/config/*.ini
+/dstard/config/*.ini
+/p25d/config/*.txt
+/nxdnd/config/*.txt
+/ysfd/config/*.txt
+/dstard/config/*.txt
+
+# Generated host lists and local reflector overrides (never commit).
+/p25d/hostfiles/
+/nxdnd/hostfiles/
+/ysfd/hostfiles/
+/dstard/hostfiles/

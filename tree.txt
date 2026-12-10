@@ -1,92 +1,87 @@
-.
-|-- .gitignore
-|-- LICENSE
-|-- README.md
-|-- alltune2uninstallhowto.txt
-|-- VERSION
-|-- api
-|   |-- connect.php
-|   |-- direct_link.php
-|   |-- favorites.php
-|   `-- status.php
-|-- app
-|   `-- Support
-|       |-- ApiAuthGuard.php
-|       |-- AppAuth.php
-|       |-- AppCsrf.php
-|       |-- AppSession.php
-|       |-- Config.php
-|       |-- FavoritesStore.php
-|       |-- LifecycleAuthority.php
-|       `-- StatusHelperCache.php
-|-- bin
-|   |-- alltune2-backend-config-migrate.py
-|   |-- alltune2-dmr-lifecycle.sh
-|   |-- alltune2-dmr-process.py
-|   |-- alltune2-m17-recovery.sh
-|   |-- alltune2-native-config-check.py
-|   |-- alltune2-native-control.py
-|   |-- alltune2-private-link.sh
-|   `-- alltune2-status-cache-refresh.php
-|-- bmtd
-|   |-- alltune2-bmtd-helper.sh
-|   |-- bin
-|   |   |-- bmtd
-|   |   `-- bmtdamd
-|   |-- config
-|   |   `-- bmtd.ini.example
-|   `-- docs
-|       `-- BMTD-COPYRIGHT-NOTICE.md
-|-- config.ini.example
-|-- data
-|   `-- favorites.example.txt
-|-- docs
-|   `-- .gitkeep
-|-- ipsc3
-|   |-- alltune2-ipsc3d-helper.sh
-|   |-- bin
-|   |   |-- ipsc3d-amd64
-|   |   `-- ipsc3d-arm64
-|   |-- config
-|   |   `-- ipsc3d.ini.example
-|   `-- docs
-|       `-- IPSC3D-COPYRIGHT-NOTICE.md
-|-- logs
-|   `-- .gitkeep
-|-- m17d
-|   |-- alltune2-m17d-helper.sh
-|   |-- alltune2-m17d-runner.sh
-|   |-- bin
-|   |   |-- m17amd64
-|   |   `-- m17d-arm64
-|   |-- config
-|   |   `-- m17d.ini.example
-|   `-- docs
-|       `-- M17D-COPYRIGHT-NOTICE.md
-|-- public
-|   |-- alltune2_ribbon_bar.php
-|   |-- assets
-|   |   |-- css
-|   |   |   `-- style.css
-|   |   `-- js
-|   |       |-- app.js
-|   |       `-- theme.js
-|   |-- favorites.php
-|   |-- index.php
-|   |-- login.php
-|   `-- logout.php
-|-- screenshot-light.png
-|-- screenshot.png
-|-- setup_alltune2.sh
-|-- tgif
-|   |-- alltune2-tgifd-helper.sh
-|   |-- bin
-|   |   |-- tgifd
-|   |   `-- tgifdamd
-|   |-- config
-|   |   `-- tgifd.ini.example
-|   `-- docs
-|       `-- TGIFD-COPYRIGHT-NOTICE.md
-|-- tools
-|   `-- alltune2_set_admin_password.php
-`-- tree.txt
+AllTune2 source inventory
+.gitignore
+LICENSE
+README.md
+VERSION
+api/connect.php
+api/direct_link.php
+api/favorites.php
+api/status.php
+app/Support/ApiAuthGuard.php
+app/Support/AppAuth.php
+app/Support/AppCsrf.php
+app/Support/AppSession.php
+app/Support/Config.php
+app/Support/DeploymentContext.php
+app/Support/FavoritesStore.php
+app/Support/LifecycleAuthority.php
+app/Support/ReflectorNative.php
+app/Support/StatusHelperCache.php
+bin/alltune2-backend-config-migrate.py
+bin/alltune2-dmr-lifecycle.sh
+bin/alltune2-dmr-process.py
+bin/alltune2-host-lists.py
+bin/alltune2-m17-recovery.sh
+bin/alltune2-native-config-check.py
+bin/alltune2-native-control.py
+bin/alltune2-private-link.sh
+bin/alltune2-reflector-lifecycle.py
+bin/alltune2-reflector-request.py
+bin/alltune2-status-cache-refresh.php
+bin/dstar_target.py
+bin/ysf_target.py
+bmtd/alltune2-bmtd-helper.sh
+bmtd/bin/bmtd
+bmtd/bin/bmtdamd
+bmtd/config/bmtd.ini.example
+bmtd/docs/BMTD-COPYRIGHT-NOTICE.md
+config.ini.example
+data/favorites.example.txt
+docs/.gitkeep
+docs/configuration.md
+dstard/bin/dstard-amd64
+dstard/bin/dstard-arm64
+dstard/config/dstard.ini.example
+install/apache/alltune2-security.conf
+install/native_setup.py
+install/sudoers/alltune2-native-reflectors
+install/systemd/alltune2-reflector@.service
+ipsc3/alltune2-ipsc3d-helper.sh
+ipsc3/bin/ipsc3d-amd64
+ipsc3/bin/ipsc3d-arm64
+ipsc3/config/ipsc3d.ini.example
+ipsc3/docs/IPSC3D-COPYRIGHT-NOTICE.md
+logs/.gitkeep
+m17d/alltune2-m17d-helper.sh
+m17d/alltune2-m17d-runner.sh
+m17d/bin/m17amd64
+m17d/bin/m17d-arm64
+m17d/config/m17d.ini.example
+m17d/docs/M17D-COPYRIGHT-NOTICE.md
+nxdnd/bin/nxdnd-amd64
+nxdnd/bin/nxdnd-arm64
+nxdnd/config/nxdnd.ini.example
+p25d/bin/p25d-amd64
+p25d/bin/p25d-arm64
+p25d/config/p25d.ini.example
+public/alltune2_ribbon_bar.php
+public/assets/css/style.css
+public/assets/js/app.js
+public/assets/js/theme.js
+public/favorites.php
+public/index.php
+public/login.php
+public/logout.php
+screenshot-light.png
+screenshot.png
+setup_alltune2.sh
+tgif/alltune2-tgifd-helper.sh
+tgif/bin/tgifd
+tgif/bin/tgifdamd
+tgif/config/tgifd.ini.example
+tgif/docs/TGIFD-COPYRIGHT-NOTICE.md
+tools/alltune2_set_admin_password.php
+tree.txt
+ysfd/bin/ysfd-amd64
+ysfd/bin/ysfd-arm64
+ysfd/config/ysfd.ini.example

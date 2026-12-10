@@ -1,13 +1,22 @@
-MYNODE="YOUR NODE"
-DVSWITCH_NODE="YOUR DVSWITCH NODE"
-BM_SelfcarePassword="CHANGE_ME"
-TGIF_HotspotSecurityKey="CHANGE_ME"
-DSTAR_ENABLED=0
-P25_ENABLED=0
-NXDN_ENABLED=0
-
-# Optional web login / security
-# Disabled by default. Leave ALLTUNE2_AUTH_ENABLED=0 for normal current behavior.
-ALLTUNE2_AUTH_ENABLED=0
-ALLTUNE2_ADMIN_USER="admin"
-ALLTUNE2_ADMIN_PASSWORD_HASH=""
+; AllTune2 configuration example. Do not use example identities or credentials.
+; Existing private configuration values must be preserved during updates.
+; AllTune2: Main AllStarLink node; discovered from Asterisk when unambiguous.
+MYNODE = "YOUR NODE"
+; AllTune2: Historical key name for the private AllStar digital-audio node. It does not require legacy bridge software.
+DVSWITCH_NODE = "YOUR PRIVATE NODE"
+; AllTune2: Private BrandMeister hotspot password; retain the configured value.
+BM_SelfcarePassword = "CHANGE_ME"
+; AllTune2: Private TGIF hotspot security key; retain the configured value.
+TGIF_HotspotSecurityKey = "CHANGE_ME"
+; AllTune2: 1 enables configured native D-Star; 0 hides/disables the mode.
+DSTAR_ENABLED = 0
+; AllTune2: 1 enables configured native P25; 0 hides/disables the mode.
+P25_ENABLED = 0
+; AllTune2: 1 enables configured native NXDN; 0 hides/disables the mode.
+NXDN_ENABLED = 0
+; AllTune2: 1 enables dashboard login; 0 disables login.
+ALLTUNE2_AUTH_ENABLED = 0
+; AllTune2: Local dashboard administrator username.
+ALLTUNE2_ADMIN_USER = "admin"
+; AllTune2: Password hash managed by setup --set-admin-password; never insert plaintext.
+ALLTUNE2_ADMIN_PASSWORD_HASH = ""

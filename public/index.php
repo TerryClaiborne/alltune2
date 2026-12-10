@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+use App\Support\DeploymentContext;
+
 require_once dirname(__DIR__) . '/app/Support/AppSession.php';
 \App\Support\AppSession::start();
 
@@ -67,7 +69,6 @@ $tgifKey = trim((string) $config->get('TGIF_HotspotSecurityKey', ''));
 $dstarEnabled = config_flag_enabled($config, 'DSTAR_ENABLED');
 $p25Enabled = config_flag_enabled($config, 'P25_ENABLED');
 $nxdnEnabled = config_flag_enabled($config, 'NXDN_ENABLED');
-$dvswitchScriptAvailable = is_file('/opt/MMDVM_Bridge/dvswitch.sh');
 
 $hasRealMyNode = !is_placeholder_config_value($myNode);
 $hasRealDvSwitchNode = !is_placeholder_config_value($dvswitchNode);
@@ -82,15 +83,15 @@ $modeAvailability = [
     'ECHO' => $hasRealMyNode,
     'BM'   => $hasRealMyNode && $hasRealDvSwitchNode && $hasRealBmPassword,
     'TGIF'  => $hasRealMyNode && $hasRealDvSwitchNode && $hasRealTgifKey,
-    'YSF'   => $hasRealMyNode && $hasRealDvSwitchNode,
-    'DSTAR' => $hasRealMyNode && $hasRealDvSwitchNode && $dstarEnabled && $dvswitchScriptAvailable,
-    'P25'   => $hasRealMyNode && $hasRealDvSwitchNode && $p25Enabled && $dvswitchScriptAvailable,
-    'NXDN'  => $hasRealMyNode && $hasRealDvSwitchNode && $nxdnEnabled && $dvswitchScriptAvailable,
-    'M17'   => $hasRealMyNode && $hasRealDvSwitchNode && is_file(dirname(__DIR__) . '/m17d/alltune2-m17d-helper.sh') && is_file(dirname(__DIR__) . '/m17d/alltune2-m17d-runner.sh') && (is_file(dirname(__DIR__) . '/m17d/bin/m17d-arm64') || is_file(dirname(__DIR__) . '/m17d/bin/m17amd64')),
+    'YSF'   => $hasRealMyNode && $hasRealDvSwitchNode && is_file(dirname(__DIR__).'/bin/alltune2-reflector-request.py') && is_file(dirname(__DIR__).'/ysfd/config/ysfd.ini'),
+    'DSTAR' => $hasRealMyNode && $hasRealDvSwitchNode && $dstarEnabled && is_file(dirname(__DIR__).'/bin/alltune2-reflector-request.py') && is_file(dirname(__DIR__).'/dstard/config/dstard.ini'),
+    'P25'   => $hasRealMyNode && $hasRealDvSwitchNode && $p25Enabled && is_file(dirname(__DIR__).'/bin/alltune2-reflector-request.py') && is_file(dirname(__DIR__).'/p25d/config/p25d.ini'),
+    'NXDN'  => $hasRealMyNode && $hasRealDvSwitchNode && $nxdnEnabled && is_file(dirname(__DIR__).'/bin/alltune2-reflector-request.py') && is_file(dirname(__DIR__).'/nxdnd/config/nxdnd.ini'),
+    'M17'   => $hasRealMyNode && $hasRealDvSwitchNode && is_file(DeploymentContext::hardwareRoot() . '/m17d/alltune2-m17d-helper.sh') && is_file(DeploymentContext::hardwareRoot() . '/m17d/alltune2-m17d-runner.sh') && (is_file(DeploymentContext::hardwareRoot() . '/m17d/bin/m17d-arm64') || is_file(DeploymentContext::hardwareRoot() . '/m17d/bin/m17amd64')),
     'IPSC3' => $hasRealMyNode && $hasRealDvSwitchNode
-        && is_file(dirname(__DIR__) . '/ipsc3/alltune2-ipsc3d-helper.sh')
-        && is_file(dirname(__DIR__) . '/ipsc3/config/ipsc3d.ini')
-        && (is_file(dirname(__DIR__) . '/ipsc3/bin/ipsc3d-arm64') || is_file(dirname(__DIR__) . '/ipsc3/bin/ipsc3d-amd64')),
+        && is_file(DeploymentContext::hardwareRoot() . '/ipsc3/alltune2-ipsc3d-helper.sh')
+        && is_file(DeploymentContext::hardwareRoot() . '/ipsc3/config/ipsc3d.ini')
+        && (is_file(DeploymentContext::hardwareRoot() . '/ipsc3/bin/ipsc3d-arm64') || is_file(DeploymentContext::hardwareRoot() . '/ipsc3/bin/ipsc3d-amd64')),
 ];
 
 $autoloadDvSwitch = isset($_SESSION['autoload_dvswitch'])
@@ -137,19 +138,20 @@ $nodeStatsUrl = $hasRealMyNode
     ? 'https://stats.allstarlink.org/stats/' . rawurlencode($myNode)
     : 'https://stats.allstarlink.org/';
 
-$dvswitchCockpitDir = dirname(__DIR__, 2) . '/dvswitch_cockpit';
-$dvswitchHref = is_dir($dvswitchCockpitDir)
-    ? '/dvswitch_cockpit/'
-    : '/dvswitch/';
+$dvswitchCockpitDir = dirname(DeploymentContext::hardwareRoot()) . '/dvswitch_cockpit';
+$cockpitAvailable = is_file($dvswitchCockpitDir . '/index.php');
 
 $navItems = [
-    ['label' => 'Dashboard', 'href' => '/alltune2/public/index.php', 'active' => true],
-    ['label' => 'Favorites', 'href' => '/alltune2/public/favorites.php', 'active' => false],
+    ['label' => 'Dashboard', 'href' => DeploymentContext::url('/public/index.php'), 'active' => true],
+    ['label' => 'Favorites', 'href' => DeploymentContext::url('/public/favorites.php'), 'active' => false],
     ['label' => 'Node Stats', 'href' => $nodeStatsUrl, 'active' => false, 'target' => '_blank'],
-    ['label' => 'DVSwitch', 'href' => $dvswitchHref, 'active' => false, 'target' => '_blank'],
 ];
 
-if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
+if ($cockpitAvailable) {
+    $navItems[] = ['label' => 'Cockpit', 'href' => '/dvswitch_cockpit/', 'active' => false, 'target' => '_blank'];
+}
+
+if (is_file(dirname(DeploymentContext::hardwareRoot()) . '/allstar_view/public/index.php')) {
     $navItems[] = ['label' => 'AllStar View', 'href' => '/allstar_view/public/', 'active' => false, 'target' => '_blank'];
 }
 
@@ -182,7 +184,7 @@ if (!array_key_exists($selectedMode, $modeOptions)) {
 $activityLines = [];
 
 $activityLines[] = [
-    'label' => 'DVSwitch Auto-Load',
+    'label' => 'Digital Auto-Load',
     'value' => $autoloadDvSwitch
         ? 'Enabled' . ($displayDvSwitchNode !== '' ? ' (' . $displayDvSwitchNode . ')' : '')
         : 'Disabled',
@@ -192,7 +194,7 @@ $activityLines[] = [
     'value' => $autoloadDvSwitchMode === 'local_monitor' ? 'Local Monitor' : 'Transceive',
 ];
 $activityLines[] = [
-    'label' => 'DVSwitch Link Active',
+    'label' => 'Digital Link Active',
     'value' => $dvswitchLinkActive ? 'Yes' : 'No',
 ];
 $activityLines[] = [
@@ -220,7 +222,7 @@ $activityLines[] = [
             }
         }());
     </script>
-    <link rel="stylesheet" href="/alltune2/public/assets/css/style.css">
+    <link rel="stylesheet" href="<?= htmlspecialchars(DeploymentContext::url('/public/assets/css/style.css'), ENT_QUOTES, 'UTF-8') ?>">
 </head>
 <body>
 <div class="page">
@@ -288,10 +290,10 @@ $activityLines[] = [
                     <span class="auth-pill auth-pill-normal">Normal Mode</span>
                 <?php elseif ($authLoggedIn): ?>
                     <span class="auth-pill auth-pill-signed-in">Signed In</span>
-                    <a class="auth-link" href="/alltune2/public/logout.php">Logout</a>
+                    <a class="auth-link" href="<?= htmlspecialchars(DeploymentContext::url('/public/logout.php'), ENT_QUOTES, 'UTF-8') ?>">Logout</a>
                 <?php else: ?>
                     <span class="auth-pill auth-pill-view-only">View Only</span>
-                    <a class="auth-link" href="/alltune2/public/login.php">Login</a>
+                    <a class="auth-link" href="<?= htmlspecialchars(DeploymentContext::url('/public/login.php'), ENT_QUOTES, 'UTF-8') ?>">Login</a>
                 <?php endif; ?>
             </div>
         </div>
@@ -323,7 +325,7 @@ $activityLines[] = [
                     <form
                         id="control-form"
                         autocomplete="off"
-                        data-config-path="/var/www/html/alltune2/config.ini"
+                        data-config-path="<?= e(dirname(__DIR__) . '/config.ini') ?>"
                         data-has-real-mynode="<?= $hasRealMyNode ? '1' : '0' ?>"
                         data-has-real-dvswitch-node="<?= $hasRealDvSwitchNode ? '1' : '0' ?>"
                         data-dvswitch-node="<?= e($displayDvSwitchNode) ?>"
@@ -432,7 +434,7 @@ $activityLines[] = [
                                     class="btn btn-warning control-action-button"
                                     id="disconnect-dvswitch-button"
                                 >
-                                    Disconnect DVSwitch
+                                    Disconnect Digital
                                 </button>
 
                                 <button
@@ -532,7 +534,7 @@ $activityLines[] = [
                     <div class="helper-panel helper-panel-standalone" id="helper-panel">
                         <div class="helper-title">Network Flow</div>
                         <p class="helper-text" id="helper-text">
-                            BrandMeister, TGIF, IPSC3, YSF, D-Star, P25, NXDN, M17, AllStarLink, and EchoLink are one-step connects. Enter the target or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect once. The guidance changes with the network you select and with Disconnect Before Connect. In the Live Status box, where you see the nodes connected, the AllStarLink, EchoLink, and private DVSwitch rows let you click Transceive or Local Monitor to change that exact connection. Use the small row Disconnect for a specific direct or IAX connection. Disconnect DVSwitch clears the managed network/private-node path while leaving direct AllStarLink and EchoLink connections alone. EchoLink remains limited to one dashboard-started outbound link at a time for ASL3 driver safety. When DVSwitch Auto-Load is enabled, the configured private node is loaded using the selected Transceive or Local Monitor setting.
+                            BrandMeister, TGIF, IPSC3, YSF, D-Star, P25, NXDN, M17, AllStarLink, and EchoLink are one-step connects. Enter the target or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect once. The guidance changes with the network you select and with Disconnect Before Connect. In the Live Status box, where you see the nodes connected, the AllStarLink, EchoLink, and private digital rows let you click Transceive or Local Monitor to change that exact connection. Use the small row Disconnect for a specific direct or IAX connection. Disconnect Digital clears the managed network/private-node path while leaving direct AllStarLink and EchoLink connections alone. EchoLink remains limited to one dashboard-started outbound link at a time for ASL3 driver safety. When Digital Auto-Load is enabled, the configured private node is loaded using the selected Transceive or Local Monitor setting.
                         </p>
                     </div>
                 </div>
@@ -859,8 +861,8 @@ window.ALLTUNE2_AUTH = {
 }());
 </script>
 
-<script src="/alltune2/public/assets/js/theme.js"></script>
-<script src="/alltune2/public/assets/js/app.js"></script>
+<script src="<?= htmlspecialchars(DeploymentContext::url('/public/assets/js/theme.js'), ENT_QUOTES, 'UTF-8') ?>"></script>
+<script src="<?= htmlspecialchars(DeploymentContext::url('/public/assets/js/app.js'), ENT_QUOTES, 'UTF-8') ?>"></script>
 <script>
 (function () {
     const dtmfInput = document.getElementById('dtmf-code');

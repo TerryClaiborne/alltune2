@@ -1,27 +1,50 @@
+; AllTune2 configuration example. Do not use example identities or credentials.
+; Existing private configuration values must be preserved during updates.
+
 [identity]
+; AllTune2: Licensed station callsign.
 callsign = YOUR_CALLSIGN
 
 [private_node]
+; AllTune2: Main AllStar node number, discovered from the selected Asterisk node stanza; must match config.ini.
 mynode = YOUR_ALLSTAR_NODE
-private_node = YOUR_DVSWITCH_PRIVATE_NODE
+; AllTune2: Private digital-audio AllStar node, discovered from Asterisk; must match the main configuration.
+private_node = YOUR_PRIVATE_NODE
 
 [native_audio]
+; AllTune2: Enable this required native audio/private-node function. Keep true for normal native operation.
 enabled = true
+; AllTune2: Local Asterisk USRP address (loopback).
 usrp_host = 127.0.0.1
+; AllTune2: Local USRP receive port; match the Asterisk send port.
 usrp_listen_port = 34001
+; AllTune2: Asterisk USRP receive port; match the Asterisk channel.
 usrp_send_port = 32001
+; AllTune2: RX gain multiplier (1.0 = unity; range >0 to 8).
 rx_gain = 3.0
+; AllTune2: TX gain multiplier (1.0 = unity; range >0 to 8).
 tx_gain = 1.00
+; AllTune2: PCM peak limiter in sample units (1-32767); protects against overload.
 limiter = 32700
+; AllTune2: Enable automatic RX gain (true/false).
 agc_enabled = true
+; AllTune2: AGC target RMS (PCM units).
 agc_target_rms = 4500
+; AllTune2: Minimum AGC multiplier.
 agc_min_gain = 0.25
+; AllTune2: Maximum AGC multiplier.
 agc_max_gain = 4.0
+; AllTune2: AGC attack time (ms).
 agc_attack_ms = 60
+; AllTune2: AGC release time (ms).
 agc_release_ms = 500
+; AllTune2: AGC noise gate RMS (PCM units).
 agc_noise_gate_rms = 250
+; AllTune2: AGC peak limit (1-32767 PCM units).
 agc_peak_limit = 22000
 
 [logging]
+; AllTune2: Absolute log path under the application logs directory. Keep the installer-selected path.
 log_file = /var/www/html/alltune2/logs/m17d.log
+; AllTune2: Enable verbose packet diagnostics (true/false); keep false in normal use.
 packet_debug = false

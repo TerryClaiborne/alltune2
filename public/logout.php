@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+use App\Support\DeploymentContext;
+
 require_once dirname(__DIR__) . '/app/Support/AppSession.php';
 \App\Support\AppSession::start();
 
@@ -14,5 +16,5 @@ $config = new Config(dirname(__DIR__) . '/config.ini');
 $auth = new AppAuth($config);
 $auth->logout();
 
-header('Location: /alltune2/public/');
+header('Location: ' . DeploymentContext::url('/public/'));
 exit;

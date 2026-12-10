@@ -250,7 +250,93 @@ def publish_observation(app, backend, active, target='', pid=''):
         os.close(dirfd)
 
 
+# Native USRP idle contract: a single live Asterisk peer on a usable IPv4
+# address and no listener on the backend port. An observation error is not idle.
+def native_audio_ports(config):
+    c = configparser.ConfigParser(interpolation=None, inline_comment_prefixes=(';', '#'))
+    with Path(config).open(encoding='utf-8') as f:
+        c.read_file(f)
+    s = c['native_audio']
+    if s['usrp_host'].strip() != '127.0.0.1':
+        raise ValueError('Native audio must use loopback')
+    values = tuple(s[k].strip() for k in ('usrp_listen_port', 'usrp_send_port'))
+    if not all(re.fullmatch(r'[0-9]{1,5}', v) for v in values):
+        raise ValueError('Invalid native audio port syntax')
+    ports = tuple(map(int, values))
+    if not all(1 <= p <= 65535 for p in ports) or ports[0] == ports[1]:
+        raise ValueError('Invalid native audio ports')
+    return ports
+
+
+def udp_rows(output, port):
+    rows = []
+    for line in output.splitlines():
+        fields = line.split(None, 5)
+        if len(fields) < 5 or ':' not in fields[3]:
+            raise ValueError('Malformed UDP observation')
+        address, sep, number = fields[3].rpartition(':')
+        # ss can display wildcard local ports for unrelated UDP sockets.
+        # A wildcard is not a bound numeric audio port; keep all numeric
+        # IPv4/IPv6 bindings in the ownership observation.
+        if not address or (number != '*' and (not number.isascii() or not number.isdecimal() or not 0 <= int(number) <= 65535)):
+            raise ValueError('Malformed UDP port')
+        if number != '*' and int(number) == port:
+            rows.append((address, fields[0], fields[4], fields[5].strip() if len(fields) == 6 else ''))
+    return rows
+
+
+def verify_native_audio(output, listen, peer, executable, read_exe, require_idle=True):
+    if require_idle and udp_rows(output, listen):
+        raise ValueError('Native audio receive port occupied')
+    rows = udp_rows(output, peer)
+    if len(rows) != 1:
+        raise ValueError('Asterisk peer absent or ambiguous')
+    address, state, remote, owners = rows[0]
+    # A connected UDP socket can reject the backend's packets; require the
+    # existing unconnected Asterisk listener, with explicit process identity.
+    if address not in ('127.0.0.1', '0.0.0.0') or state != 'UNCONN' or remote not in ('0.0.0.0:*', '*:*'):
+        raise ValueError('Asterisk peer not an IPv4 listener')
+    m = re.fullmatch(r'users:\(\("asterisk",pid=([1-9][0-9]*),fd=[0-9]+\)\)', owners)
+    if not m or read_exe(int(m[1])) != os.path.realpath(executable):
+        raise ValueError('Asterisk peer executable unverified')
+
+
+def check_native_audio(config, require_idle=True):
+    if os.geteuid() != 0:
+        raise ValueError('Native audio verification requires root')
+    listen, peer = native_audio_ports(config)
+    output = subprocess.run(['/usr/bin/ss', '-H', '-u', '-a', '-n', '-p'],
+                            text=True, capture_output=True, timeout=2, check=True).stdout
+    verify_native_audio(output, listen, peer, '/usr/sbin/asterisk',
+                        lambda pid: os.readlink(f'/proc/{pid}/exe'), require_idle)
+
+
+def reflector_presence(app, processes):
+    names = ('p25d', 'nxdnd', 'ysfd', 'dstard')
+    paths = {os.path.realpath(app / name / 'bin' / f'{name}-{arch}')
+             for name in names for arch in ('arm64', 'amd64')}
+    running = any(path in paths for _, path in processes)
+    pending = any(recovery_marker(app / 'run' / marker)
+                  for name in names for marker in (f'{name}-recovery.json', f'{name}-effective.ini',
+                                                  f'{name}-audio.ini', f'alltune2-{name}.state'))
+    return running or pending
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == 'verify-native-audio' and sys.argv[3] in ('idle', 'peer'):
+        app = Path(__file__).resolve().parent.parent
+        if reflector_presence(app, process_paths()):
+            raise ValueError('Other native reflector owner or recovery obligation present')
+        check_native_audio(sys.argv[2], sys.argv[3] == 'idle')
+        return 0
+    if sys.argv[1:2] == ['check-reflector-idle'] and len(sys.argv) == 3:
+        app = Path(sys.argv[2])
+        # Controllers can run while idle; their radio subprocesses and recovery
+        # records must be absent before any setup operation.
+        run = app / 'run'
+        if run.is_symlink() or (run.exists() and not run.is_dir()):
+            raise ValueError('Unsafe native runtime directory')
+        return 1 if reflector_presence(app, process_paths()) else 0
     if sys.argv[1:2] == ['check-legacy-markers'] and len(sys.argv) == 3:
         reject_legacy_dmr_markers(Path(sys.argv[2]))
         return 0
@@ -312,5 +398,5 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
-    except (OSError, ValueError, AttributeError, configparser.Error, subprocess.SubprocessError):
+    except (OSError, ValueError, KeyError, AttributeError, configparser.Error, subprocess.SubprocessError):
         sys.exit(1)

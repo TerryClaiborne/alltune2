@@ -49,16 +49,18 @@
         // A late status sample is confirmation, not a second connection event.
         spokenConnectedNodes: new Set(),
         audioActionEpoch: 0,
+        statusActionEpoch: 0,
+        unverifiedStatusSince: null,
         activeModePointerNode: '',
         activeModePointerTimer: null,
         manualAutoloadPreference: null,
         privateNodeLossCleanupInFlight: false,
         privateNodeLossCleanupGeneration: null,
         endpoints: {
-            status: '/alltune2/api/status.php',
-            connect: '/alltune2/api/connect.php',
-            direct: '/alltune2/api/direct_link.php',
-            favorites: '/alltune2/api/favorites.php',
+            status: '../api/status.php',
+            connect: '../api/connect.php',
+            direct: '../api/direct_link.php',
+            favorites: '../api/favorites.php',
         },
         auth: {
             enabled: !!window.ALLTUNE2_AUTH?.enabled,
@@ -552,6 +554,32 @@
         return links.some((link) => String(link?.node ?? '').trim() === dvswitchNode && linkLooksKeyed(link, state.dvswitchKeyedHoldSeconds));
     }
 
+    // Use the same observed RX/TX state as the newer native network card.
+    // null means no authoritative newer-mode override: retain existing behavior.
+    function nativePrivateActivity(payload) {
+        if (payload?.status_observation !== 'verified' || typeof payload.lifecycle_generation !== 'string') return null;
+        const modes = [['P25','p25'], ['NXDN','nxdn'], ['YSF','ysf'], ['DSTAR','dstar']];
+        const active = modes.filter(([, key]) => (payload.networks?.[key] || payload[key])?.active === true);
+        if (active.length !== 1) return null;
+        const [mode, key] = active[0];
+        if (normalizeMode(payload.managed_dvswitch_mode ?? payload.system?.managed_dvswitch_mode ?? '') !== mode) return null;
+        const network = payload.networks?.[key] || payload[key];
+        if (typeof network.keyed !== 'boolean' || !payloadModeLooksActive(network)) return null;
+        return network.keyed;
+    }
+
+    function nativePrivateSnapshot(allstar, payload) {
+        if (!allstar) return allstar;
+        const keyed = nativePrivateActivity(payload);
+        return keyed === null ? allstar : {...allstar, nativePrivateKeyed: keyed};
+    }
+
+    function privateRowActivity(allstar, isPrivate, linkKeyed, externalAudio) {
+        const native = allstar?.nativePrivateKeyed;
+        if (isPrivate && typeof native === 'boolean') return {keyed: native, external: false};
+        return {keyed: linkKeyed, external: isPrivate && externalAudio};
+    }
+
     function payloadModeLooksActive(payload) {
         const label = payload?.label || payload?.state || payload?.status || '';
         const text = String(label).trim().toUpperCase();
@@ -695,7 +723,7 @@
                 continue;
             }
 
-            if (labelEl.textContent.trim().toUpperCase() !== 'DVSWITCH AUTO-LOAD') {
+            if (labelEl.textContent.trim().toUpperCase() !== 'DIGITAL AUTO-LOAD') {
                 continue;
             }
 
@@ -2214,15 +2242,15 @@
         }
 
         if (normalized === 'DSTAR') {
-            return `D-Star is not configured on this system. Real MYNODE and DVSWITCH_NODE values plus DSTAR_ENABLED=1 are required in ${configPath}, and /opt/MMDVM_Bridge/dvswitch.sh must exist. Connect is disabled until that is configured.`;
+            return `D-Star is not configured on this system. Real MYNODE and DVSWITCH_NODE values plus DSTAR_ENABLED=1 are required in ${configPath}, and the native D-Star configuration and controller must exist. Connect is disabled until that is configured.`;
         }
 
         if (normalized === 'P25') {
-            return `P25 is not configured on this system. Real MYNODE and DVSWITCH_NODE values plus P25_ENABLED=1 are required in ${configPath}, and /opt/MMDVM_Bridge/dvswitch.sh must exist. Connect is disabled until that is configured.`;
+            return `P25 is not configured on this system. Real MYNODE and DVSWITCH_NODE values plus P25_ENABLED=1 are required in ${configPath}, and native P25D must be installed.`;
         }
 
         if (normalized === 'NXDN') {
-            return `NXDN is not configured on this system. Real MYNODE and DVSWITCH_NODE values plus NXDN_ENABLED=1 are required in ${configPath}, and /opt/MMDVM_Bridge/dvswitch.sh must exist. Connect is disabled until that is configured.`;
+            return `NXDN is not configured on this system. Real MYNODE and DVSWITCH_NODE values plus NXDN_ENABLED=1 are required in ${configPath}, and native NXDND must be installed.`;
         }
 
         if (normalized === 'M17') return 'M17D is not installed and verified on this development system. Connect remains disabled.';
@@ -2332,7 +2360,7 @@
             const label = labelEl.textContent.trim().toUpperCase();
             const value = valueEl.textContent.trim().toUpperCase();
 
-            if (label === 'DVSWITCH LINK ACTIVE') {
+            if (label === 'DIGITAL LINK ACTIVE') {
                 if (value === 'YES') {
                     return true;
                 }
@@ -2572,6 +2600,10 @@
     }
 
     function setBusy(isBusy) {
+        if (isBusy && !state.busy) {
+            state.statusActionEpoch++;
+            state.unverifiedStatusSince = null;
+        }
         state.busy = !!isBusy;
         updateControlCenterWriteState();
 
@@ -2661,32 +2693,32 @@
             },
             YSF: {
                 name: 'YSF',
-                target: 'a room or reflector',
-                extra: '',
-                disconnect: 'Disconnect removes the current YSF connection.',
+                target: 'a YSF room, reflector ID, host:port, or FCS room',
+                extra: ' AllTune2 starts native YSFD and loads the configured private node automatically.',
+                disconnect: 'Disconnect retires native YSFD and verifies restoration of the audio path.',
             },
             DSTAR: {
                 name: 'D-Star',
                 target: 'a reflector such as REF030EL or XLX913XL (reflector + module + L)',
-                extra: ' The configured private node loads automatically.',
-                disconnect: 'Disconnect removes the current D-Star connection.',
+                extra: ' AllTune2 starts native D-Star and loads the configured private node automatically. XLX can specify :DPLUS, :DEXTRA or :DCS if needed.',
+                disconnect: 'Disconnect retires native D-Star and verifies restoration of the audio path.',
             },
             P25: {
                 name: 'P25',
                 target: 'a talkgroup',
-                extra: ' AllTune2 switches DVSwitch to P25 and loads the configured private node automatically.',
-                disconnect: 'Disconnect clears the P25 connection and returns DVSwitch to DMR mode.',
+                extra: ' AllTune2 starts native P25D and loads the configured private node automatically. TG10 is the built-in Parrot.',
+                disconnect: 'Disconnect retires native P25D and verifies restoration of the audio path.',
             },
             NXDN: {
                 name: 'NXDN',
                 target: 'a talkgroup',
-                extra: ' AllTune2 switches DVSwitch to NXDN and loads the configured private node automatically.',
-                disconnect: 'Disconnect clears the NXDN connection and returns DVSwitch to DMR mode.',
+                extra: ' AllTune2 starts native NXDND and loads the configured private node automatically. TG10 is the built-in Parrot.',
+                disconnect: 'Disconnect retires native NXDND and verifies restoration of the audio path.',
             },
             M17: {
                 name: 'M17',
                 target: 'an M17 reflector/module such as M17-432 H, or M17-M17# for the Parrot test',
-                extra: ' Parrot uses module Z internally and the special #PARROT destination; module Z itself is not the parrot. With Transceive, audio is exchanged with the private DVSwitch link. Local Monitor receives from that link without transmitting to it. Other connected links retain their own selected modes.',
+                extra: ' Parrot uses module Z internally and the special #PARROT destination; module Z itself is not the parrot. With Transceive, audio is exchanged with the private digital link. Local Monitor receives from that link without transmitting to it. Other connected links retain their own selected modes.',
                 disconnect: 'Disconnect stops the current M17 connection.',
             },
             IPSC3: {
@@ -2704,7 +2736,7 @@
                 ? `With Disconnect Before Connect on, ${info.name} still uses the normal managed-network handoff and leaves direct AllStarLink and EchoLink connections alone. The checkbox takes effect when the next connection is AllStarLink or EchoLink.`
                 : `With Disconnect Before Connect off, ${info.name} can stay connected while you add direct AllStarLink nodes or one dashboard-started EchoLink link.`;
 
-            return `${info.name} is a one-step connect. Enter ${info.target}, or load one from Saved Favorites. Choose Transceive or Local Monitor, and press Connect once. Wait for Live Status to confirm the connection. To change the target, enter or load the new one and press Connect again.${info.extra} In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor on the private node to change how it is linked. ${info.disconnect} Once the managed/private path is disconnected, each further main Disconnect removes one outbound direct node, regardless of the checkbox. Disconnect DVSwitch stops the managed network and removes its private-node link while leaving direct AllStarLink and EchoLink connections alone. ${disconnectBeforeText}`;
+            return `${info.name} is a one-step connect. Enter ${info.target}, or load one from Saved Favorites. Choose Transceive or Local Monitor, and press Connect once. Wait for Live Status to confirm the connection. To change the target, enter or load the new one and press Connect again.${info.extra} In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor on the private node to change how it is linked. ${info.disconnect} Once the managed/private path is disconnected, each further main Disconnect removes one outbound direct node, regardless of the checkbox. Disconnect Digital stops the managed network and removes its private-node link while leaving direct AllStarLink and EchoLink connections alone. ${disconnectBeforeText}`;
         }
 
         if (mode === 'ASL') {
@@ -2712,7 +2744,7 @@
                 ? 'With Disconnect Before Connect on, the private node and earlier dashboard-started direct links are removed first. True IAX, Web Transceiver, and named app_rpt/IAX clients stay connected and use their own row Disconnect.'
                 : 'With Disconnect Before Connect off, the private node and existing direct links stay connected, and more AllStarLink nodes can be added.';
 
-            return `AllStarLink: enter a node number or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect. In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor to change that exact node, or use its row Disconnect. The main Disconnect removes the managed/private connection first, then an outbound direct node one at a time. Disconnect DVSwitch clears the managed network/private-node path but leaves direct nodes alone; ${disconnectBeforeText}`;
+            return `AllStarLink: enter a node number or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect. In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor to change that exact node, or use its row Disconnect. The main Disconnect removes the managed/private connection first, then an outbound direct node one at a time. Disconnect Digital clears the managed network/private-node path but leaves direct nodes alone; ${disconnectBeforeText}`;
         }
 
         if (mode === 'ECHO') {
@@ -2720,7 +2752,7 @@
                 ? 'With Disconnect Before Connect on, the private node and earlier dashboard-started direct links are removed first. An existing EchoLink link uses EchoLink’s protected disconnect timing and cleanup.'
                 : 'With Disconnect Before Connect off, the private node and AllStarLink connections stay connected. Only one dashboard-started outbound EchoLink link is allowed; incoming links are separate.';
 
-            return `EchoLink: enter the mapped node as 3 plus the six-digit EchoLink number, or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect. Example: 3001234. In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor to change that exact node, or use its row Disconnect. An outbound mode change may be blocked while another EchoLink link is active. Disconnect DVSwitch clears the managed network/private-node path but leaves direct nodes alone; ${disconnectBeforeText}`;
+            return `EchoLink: enter the mapped node as 3 plus the six-digit EchoLink number, or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect. Example: 3001234. In the Live Status box, where you see the nodes connected, click Transceive or Local Monitor to change that exact node, or use its row Disconnect. An outbound mode change may be blocked while another EchoLink link is active. Disconnect Digital clears the managed network/private-node path but leaves direct nodes alone; ${disconnectBeforeText}`;
         }
 
         return 'Select a network, enter a target or load it from Saved Favorites, choose Transceive or Local Monitor, and press Connect. Wait for Live Status to confirm the result before the next action.';
@@ -3187,11 +3219,11 @@
         function networkInfoForLink(link, rawNode, isDvSwitchNode) {
             if (isDvSwitchNode) {
                 return {
-                    label: 'DVSwitch',
+                    label: 'Digital',
                     sublabel: 'Private Link',
                     className: 'dvswitch',
-                    description: 'Private DVSwitch audio link',
-                    fullDescription: 'Private DVSwitch audio link',
+                    description: 'Private digital audio link',
+                    fullDescription: 'Private digital audio link',
                     canSaveFavorite: false,
                     favoriteMode: '',
                     favoriteName: '',
@@ -3312,9 +3344,10 @@
                     const isDvSwitchNode = dvswitchNode !== '' && rawNode === dvswitchNode;
                     const isLocalMonitor = linkModeLabel.toLowerCase().includes('monitor');
                     const keyedHoldSeconds = isDvSwitchNode ? state.dvswitchKeyedHoldSeconds : 0.5;
-                    const rowKeyed = linkLooksKeyed(link, keyedHoldSeconds);
+                    const rowActivity = privateRowActivity(allstarPayload, isDvSwitchNode, linkLooksKeyed(link, keyedHoldSeconds), externalBridgeAudioActive);
+                    const rowKeyed = rowActivity.keyed;
                     const bridgeAudioForNode = bridgeAudioActive && !isDvSwitchNode && !isLocalMonitor;
-                    const bridgeAudioForDvSwitch = isDvSwitchNode && externalBridgeAudioActive;
+                    const bridgeAudioForDvSwitch = rowActivity.external;
                     const rowActive = rowKeyed || bridgeAudioForNode || bridgeAudioForDvSwitch;
 
                     card.classList.toggle('keyed', rowActive);
@@ -3329,8 +3362,8 @@
                         const keyedText = rowKeyed
                             ? '<span class="connected-node-keyed">Audio Active</span>'
                             : (bridgeAudioForDvSwitch
-                                ? '<span class="connected-node-keyed">Bridge Audio Active</span>'
-                                : (bridgeAudioForNode ? '<span class="connected-node-keyed">Audio via DVSwitch</span>' : ''));
+                                ? '<span class="connected-node-keyed">Digital Audio Active</span>'
+                                : (bridgeAudioForNode ? '<span class="connected-node-keyed">Audio via digital link</span>' : ''));
                         const elapsedText = elapsed !== ''
                             ? `<span class="connected-node-meta-item">Connected ${elapsed}</span>`
                             : '';
@@ -3373,9 +3406,10 @@
             const isIaxClientLink = rawNode !== '' && !isDvSwitchNode && !isPureIaxChannelLink && (!/^\d+$/.test(rawNode) || connectionType === 'client' || connectionType === 'iax');
             const isLocalMonitor = linkModeLabel.toLowerCase().includes('monitor');
             const keyedHoldSeconds = isDvSwitchNode ? state.dvswitchKeyedHoldSeconds : 0.5;
-            const rowKeyed = linkLooksKeyed(link, keyedHoldSeconds);
+            const rowActivity = privateRowActivity(allstarPayload, isDvSwitchNode, linkLooksKeyed(link, keyedHoldSeconds), externalBridgeAudioActive);
+            const rowKeyed = rowActivity.keyed;
             const bridgeAudioForNode = bridgeAudioActive && !isDvSwitchNode && !isLocalMonitor;
-            const bridgeAudioForDvSwitch = isDvSwitchNode && externalBridgeAudioActive;
+            const bridgeAudioForDvSwitch = rowActivity.external;
             const rowActive = rowKeyed || bridgeAudioForNode || bridgeAudioForDvSwitch;
             const network = networkInfoForLink(link, rawNode, isDvSwitchNode);
 
@@ -3383,8 +3417,8 @@
             const keyedText = rowKeyed
                 ? '<span class="connected-node-keyed">Audio Active</span>'
                 : (bridgeAudioForDvSwitch
-                    ? '<span class="connected-node-keyed">Bridge Audio Active</span>'
-                    : (bridgeAudioForNode ? '<span class="connected-node-keyed">Audio via DVSwitch</span>' : ''));
+                    ? '<span class="connected-node-keyed">Digital Audio Active</span>'
+                    : (bridgeAudioForNode ? '<span class="connected-node-keyed">Audio via digital link</span>' : ''));
             const elapsedText = elapsed !== ''
                 ? `<span class="connected-node-meta-item">Connected ${elapsed}</span>`
                 : '';
@@ -3402,7 +3436,7 @@
                         data-disconnect-dvswitch="${node}"
                         ${disableDisconnectButton ? 'disabled' : ''} ${authLoginRequired() ? 'title="Login required to control AllTune2"' : ''}
                     >
-                        ${pendingDisconnect ? 'Disconnecting...' : 'Disconnect DVSwitch'}
+                        ${pendingDisconnect ? 'Disconnecting...' : 'Disconnect Digital'}
                     </button>
                 `
                 : isPureIaxChannelLink
@@ -3613,13 +3647,13 @@
                 ? `${dmrActiveNetwork}${dmrActiveTarget ? ` (TG ${dmrActiveTarget})` : ''}`
                 : (dmrNetwork ? `${dmrNetwork}${dmrReady ? ' (Ready)' : ' (Preparing)'}` : '-')
         );
-        updateActivityValue('DVSwitch Auto-Load', autoLoadValue);
+        updateActivityValue('Digital Auto-Load', autoLoadValue);
         updateActivityValue('Link Mode', autoloadModeLabel(autoloadMode));
         updateActivityValue(
-            'DVSwitch Active Link Mode',
+            'Digital Active Link Mode',
             activeDvSwitchMode ? autoloadModeLabel(activeDvSwitchMode) : '-'
         );
-        updateActivityValue('DVSwitch Link Active', dvswitchActive ? 'Yes' : 'No');
+        updateActivityValue('Digital Link Active', dvswitchActive ? 'Yes' : 'No');
         updateActivityValue('Disconnect Before Connect', disconnectBeforeConnect ? 'Enabled' : 'Disabled');
         updateActivityValue('Current Status', statusText);
     }
@@ -3654,7 +3688,7 @@
         const nxdn = payload.networks?.nxdn || payload.nxdn || null;
         const m17 = payload.networks?.m17 || payload.m17 || null;
         const ipsc3 = payload.networks?.ipsc3 || payload.ipsc3 || null;
-        const allstar = payload.allstar || payload.networks?.allstar || null;
+        const allstar = nativePrivateSnapshot(payload.allstar || payload.networks?.allstar || null, payload);
         const reportedManagedMode = normalizeMode(
             payload.managed_dvswitch_mode ?? system.managed_dvswitch_mode ?? ''
         );
@@ -3695,16 +3729,16 @@
         applyKeyedStateToCard(els.statusTgif, payloadModeLooksActive(tgif) && dvswitchLinkLooksKeyed(allstar));
 
         setStatusCardFromNetwork(els.statusYsf, ysf, 'YSF', 'Idle', liveFavorites);
-        applyKeyedStateToCard(els.statusYsf, payloadModeLooksActive(ysf) && dvswitchLinkLooksKeyed(allstar));
+        applyKeyedStateToCard(els.statusYsf, payloadModeLooksActive(ysf) && !!ysf?.keyed);
 
         setStatusCardFromNetwork(els.statusDstar, dstar, 'DSTAR', 'Idle', liveFavorites);
-        applyKeyedStateToCard(els.statusDstar, payloadModeLooksActive(dstar) && dvswitchLinkLooksKeyed(allstar));
+        applyKeyedStateToCard(els.statusDstar, payloadModeLooksActive(dstar) && !!dstar?.keyed);
 
         setStatusCardFromNetwork(els.statusP25, p25, 'P25', 'Idle', liveFavorites);
-        applyKeyedStateToCard(els.statusP25, payloadModeLooksActive(p25) && dvswitchLinkLooksKeyed(allstar));
+        applyKeyedStateToCard(els.statusP25, payloadModeLooksActive(p25) && !!p25?.keyed);
 
         setStatusCardFromNetwork(els.statusNxdn, nxdn, 'NXDN', 'Idle', liveFavorites);
-        applyKeyedStateToCard(els.statusNxdn, payloadModeLooksActive(nxdn) && dvswitchLinkLooksKeyed(allstar));
+        applyKeyedStateToCard(els.statusNxdn, payloadModeLooksActive(nxdn) && !!nxdn?.keyed);
 
         setStatusCardFromNetwork(els.statusM17, m17, 'M17', 'Idle', liveFavorites);
         applyKeyedStateToCard(els.statusM17, !!m17?.keyed);
@@ -3825,7 +3859,7 @@
         const nxdn = payload.networks?.nxdn || payload.nxdn || null;
         const m17 = payload.networks?.m17 || payload.m17 || null;
         const ipsc3 = payload.networks?.ipsc3 || payload.ipsc3 || null;
-        const allstar = payload.allstar || payload.networks?.allstar || null;
+        const allstar = nativePrivateSnapshot(payload.allstar || payload.networks?.allstar || null, payload);
 
         const actionManagedMode = normalizeMode(
             payload.managed_dvswitch_mode ?? system.managed_dvswitch_mode ?? ''
@@ -3857,22 +3891,22 @@
 
         if (ysf) {
             setStatusCardFromNetwork(els.statusYsf, ysf, 'YSF', 'Idle');
-            applyKeyedStateToCard(els.statusYsf, payloadModeLooksActive(ysf) && dvswitchLinkLooksKeyed(allstar));
+            applyKeyedStateToCard(els.statusYsf, payloadModeLooksActive(ysf) && !!ysf?.keyed);
         }
 
         if (dstar) {
             setStatusCardFromNetwork(els.statusDstar, dstar, 'DSTAR', 'Idle');
-            applyKeyedStateToCard(els.statusDstar, payloadModeLooksActive(dstar) && dvswitchLinkLooksKeyed(allstar));
+            applyKeyedStateToCard(els.statusDstar, payloadModeLooksActive(dstar) && !!dstar?.keyed);
         }
 
         if (p25) {
             setStatusCardFromNetwork(els.statusP25, p25, 'P25', 'Idle');
-            applyKeyedStateToCard(els.statusP25, payloadModeLooksActive(p25) && dvswitchLinkLooksKeyed(allstar));
+            applyKeyedStateToCard(els.statusP25, payloadModeLooksActive(p25) && !!p25?.keyed);
         }
 
         if (nxdn) {
             setStatusCardFromNetwork(els.statusNxdn, nxdn, 'NXDN', 'Idle');
-            applyKeyedStateToCard(els.statusNxdn, payloadModeLooksActive(nxdn) && dvswitchLinkLooksKeyed(allstar));
+            applyKeyedStateToCard(els.statusNxdn, payloadModeLooksActive(nxdn) && !!nxdn?.keyed);
         }
 
         if (m17) {
@@ -4022,12 +4056,52 @@
         return payload;
     }
 
+    // Status snapshots can collide with either native controller's maintenance
+    // lock or with an action. An incomplete sample must not erase a confirmed
+    // talkgroup, fabricate an idle event, or trigger browser recovery.
+    function acceptLiveObservation(payload, requestEpoch, actionInProgress) {
+        if (actionInProgress || state.busy || requestEpoch !== state.statusActionEpoch) {
+            return false;
+        }
+        if (payload.status_observation === 'verified' && typeof payload.lifecycle_generation === 'string') {
+            state.unverifiedStatusSince = null;
+            return true;
+        }
+        const now = Date.now();
+        if (state.unverifiedStatusSince === null) state.unverifiedStatusSince = now;
+        const reason = payload.status_observation;
+        const hardError = ['conflicting_owners', 'legacy_route_invalid', 'recovery_observation_partial'].includes(reason);
+        // Short contention: retain the last display without inventing a state.
+        // Persistent uncertainty: explicitly warn and clear unverified keyed
+        // lights, without claiming a disconnect or concealing recovery errors.
+        if (hardError || now - state.unverifiedStatusSince >= 3500) {
+            const detail = reason === 'conflicting_owners' ? 'CONFLICTING NATIVE REFLECTOR OWNERS'
+                : reason === 'legacy_route_invalid' ? 'SHARED LEGACY ROUTE STATE INVALID'
+                : reason === 'recovery_observation_partial' ? 'NATIVE RECOVERY PENDING — STATUS INCOMPLETE'
+                : reason === 'native_observation_unavailable' ? 'NATIVE STATUS OBSERVATION UNAVAILABLE'
+                : 'STATUS OBSERVATION UNVERIFIED';
+            const text = 'ERROR: ' + detail + ' — LAST CONFIRMED TARGETS SHOWN';
+            setSystemStatus(text);
+            updateActivityValue('Current Status', text);
+            for (const card of [els.statusBm, els.statusTgif, els.statusYsf, els.statusDstar,
+                els.statusP25, els.statusNxdn, els.statusM17, els.statusIpsc3]) {
+                applyKeyedStateToCard(card, false);
+            }
+            if (typeof state.lastAllstarPayload?.nativePrivateKeyed === 'boolean') {
+                state.lastAllstarPayload = {...state.lastAllstarPayload, nativePrivateKeyed: false};
+                renderAllstarLinks(state.lastAllstarPayload);
+            }
+        }
+        return false;
+    }
+
     async function loadStatus() {
         if (state.statusRequest) {
             return state.statusRequest;
         }
 
         const audioActionEpoch = state.audioActionEpoch;
+        const statusActionEpoch = state.statusActionEpoch;
         const audioActionInProgress = state.busy;
         state.statusRequest = requestJson(state.endpoints.status, {
             method: 'GET',
@@ -4035,6 +4109,7 @@
 
         try {
             const payload = await state.statusRequest;
+            if (!acceptLiveObservation(payload, statusActionEpoch, audioActionInProgress)) return payload;
             // Keep rendering activity, but an observation spanning a local or
             // server-side transition cannot own a spoken connection event.
             const allowAudioSync = !audioActionInProgress && !state.busy && audioActionEpoch === state.audioActionEpoch
@@ -4147,7 +4222,7 @@
         setBusy(true);
 
         try {
-            // Direct Disconnect Before Connect must remove the private DVSwitch link too.
+            // Direct Disconnect Before Connect must remove the private digital link too.
             if (action === 'connect' && useDirectEndpoint && !!payload.disconnect_before_connect && readConfigAvailability().hasRealDvSwitchNode) {
                 markAudioSettleWindow(state.lastRequestedUiMode === 'ECHO' ? 6500 : 3000);
                 const released = await requestJson(state.endpoints.connect, {

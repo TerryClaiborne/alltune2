@@ -1,58 +1,96 @@
+; AllTune2 configuration example. Do not use example identities or credentials.
+; Existing private configuration values must be preserved during updates.
+
 [general]
+; AllTune2: Absolute log path under the application logs directory. Keep the installer-selected path.
 log_file = /var/www/html/alltune2/logs/tgifd.log
 
 [identity]
-callsign = YOURCALL
+; AllTune2: Licensed station callsign.
+callsign = YOUR_CALLSIGN
+; AllTune2: Your registered base DMR subscriber/gateway ID from RadioID; not the extended hotspot ID.
 dmr_id = YOUR_GATEWAY_DMR_ID
+; AllTune2: The registered/configured hotspot or repeater ID for this network. Preserve the network-specific suffix.
 hotspot_radio_id = YOUR_HOTSPOT_ID_PLUS_1
 
 [tgif]
+; AllTune2: Network server hostname or IPv4 address.
 host = tgif.network
+; AllTune2: Network server UDP port (1-65535).
 port = 62031
+; AllTune2: Network-specific hotspot/security key from the server operator. Do not reuse unrelated credentials.
 security_key = "YOUR_TGIF_SECURITY_KEY"
+; AllTune2: Initial talkgroup. The dashboard selects the effective destination on Connect.
 startup_tg = 9990
+; AllTune2: Server-specific options string. Preserve delimiters; an empty value is allowed where supported.
 options = StartRef=9990;RelinkTime=60
 
 [behavior]
+; AllTune2: Network receive timeout in milliseconds; retain the tested default.
 receive_timeout_ms = 1000
+; AllTune2: Maximum interval in seconds for a handshake response.
 handshake_timeout_seconds = 5
+; AllTune2: Fallback receive-end timeout in milliseconds when a stream disappears without a normal end.
 rx_idle_end_ms = 1500
+; AllTune2: Interval between network keepalive packets in seconds; keep the supplied default unless troubleshooting.
 keepalive_seconds = 5
+; AllTune2: Interval in seconds between periodic protocol assertions.
 protocol_assert_seconds = 30
+; AllTune2: Missed checks before trying a soft protocol refresh.
 soft_refresh_trigger_missed = 2
+; AllTune2: Number of missed network checks allowed before recovery.
 max_missed = 5
+; AllTune2: Delay in seconds between recovery connection attempts.
 reconnect_delay_seconds = 5
 
 [network]
+; AllTune2: Local network UDP bind port; 0 requests an ephemeral port.
 local_bind_port = 0
 
-
 [private_node]
+; AllTune2: Enable this required native audio/private-node function. Keep true for normal native operation.
 enabled = true
+; AllTune2: Main AllStar node number, discovered from the selected Asterisk node stanza; must match config.ini.
 mynode = "YOUR_ALLSTAR_NODE"
-private_node = "YOUR_DVSWITCH_NODE"
+; AllTune2: Private digital-audio AllStar node, discovered from Asterisk; must match the main configuration.
+private_node = YOUR_PRIVATE_NODE
+; AllTune2: Private-node connection mode: transceive (two-way) or local monitor as selected in the dashboard.
 autoload_mode = transceive
 
-
 [control]
-# Local acknowledged native control (loopback only).
+; AllTune2: Loopback UDP port for acknowledged native control, not the network server or USRP port.
 rx_port = 31103
-# Native transmit timeslot. Retains the existing key for upgrades.
+; AllTune2: Native DMR transmit timeslot: 1 or 2.
 inbound_slot = 2
 
 [native_audio]
+; AllTune2: Enable this required native audio/private-node function. Keep true for normal native operation.
 enabled = true
+; AllTune2: Local Asterisk USRP address (loopback).
 usrp_host = 127.0.0.1
+; AllTune2: Local USRP receive port; match the Asterisk send port.
 usrp_listen_port = 34001
+; AllTune2: Asterisk USRP receive port; match the Asterisk channel.
 usrp_send_port = 32001
+; AllTune2: RX gain multiplier (1.0 = unity; range >0, finite).
 rx_gain = 3.0
+; AllTune2: TX gain multiplier (1.0 = unity; range >0, finite).
 tx_gain = 0.5
+; AllTune2: PCM peak limiter in sample units (1-32767); protects against overload.
 limiter = 32700
+; AllTune2: Enable automatic RX gain (true/false).
 agc_enabled = true
+; AllTune2: AGC target RMS (PCM units).
 agc_target_rms = 4500
+; AllTune2: Minimum AGC multiplier.
 agc_min_gain = 0.25
+; AllTune2: Maximum AGC multiplier.
 agc_max_gain = 4.0
+; AllTune2: AGC attack time (ms).
 agc_attack_ms = 60
+; AllTune2: AGC release time (ms).
 agc_release_ms = 500
+; AllTune2: AGC noise gate RMS (PCM units).
 agc_noise_gate_rms = 250
+; AllTune2: AGC peak limit (1-32767 PCM units).
 agc_peak_limit = 22000

@@ -9,8 +9,13 @@ require_once dirname(__DIR__) . '/app/Support/AppAuth.php';
 require_once dirname(__DIR__) . '/app/Support/ApiAuthGuard.php';
 
 require_once dirname(__DIR__) . '/app/Support/LifecycleAuthority.php';
+require_once dirname(__DIR__) . '/app/Support/ReflectorNative.php';
 
 use App\Support\LifecycleAuthority;
+use App\Support\P25Native;
+use App\Support\NxdnNative;
+use App\Support\YsfNative;
+use App\Support\DstarNative;
 use App\Support\ApiAuthGuard;
 use App\Support\Config;
 
@@ -702,6 +707,28 @@ if (!in_array($action, ['connect', 'disconnect', 'disconnect_selected', 'disconn
 // (including Disconnect All). Keep the request-scoped authority until exit.
 if (!LifecycleAuthority::acquire(0.0)) {
     respond(['ok' => false, 'status_text' => 'ERROR: ANOTHER NODE TRANSITION IS IN PROGRESS'], 409);
+}
+if (!LifecycleAuthority::migrationRouteClear()) {
+    respond(['ok'=>false,'status_text'=>'ERROR: PRE-UPGRADE ROUTE NOT RETIRED; TRANSITION BLOCKED'],503);
+}
+$p25Inventory = P25Native::run('inventory');
+if (!P25Native::validInventory($p25Inventory) || $p25Inventory['recovery_pending']) {
+    respond(['ok'=>false,'status_text'=>'ERROR: P25 AUDIO RECOVERY OR INVENTORY UNVERIFIED; USE DISCONNECT DVSWITCH'],503);
+}
+$nxdnInventory = NxdnNative::run('inventory');
+if (!NxdnNative::validInventory($nxdnInventory) || $nxdnInventory['recovery_pending']) {
+    respond(['ok'=>false,'status_text'=>'ERROR: NXDN AUDIO RECOVERY OR INVENTORY UNVERIFIED; USE DISCONNECT DVSWITCH'],503);
+}
+$ysfInventory = YsfNative::run('inventory');
+if (!YsfNative::validInventory($ysfInventory) || $ysfInventory['recovery_pending']) {
+    respond(['ok'=>false,'status_text'=>'ERROR: YSF AUDIO RECOVERY OR INVENTORY UNVERIFIED; USE DISCONNECT DVSWITCH'],503);
+}
+$dstarInventory = DstarNative::run('inventory');
+if (!DstarNative::validInventory($dstarInventory) || $dstarInventory['recovery_pending']) {
+    respond(['ok'=>false,'status_text'=>'ERROR: DSTAR AUDIO RECOVERY OR INVENTORY UNVERIFIED; USE DISCONNECT DVSWITCH'],503);
+}
+if (count(array_filter([$p25Inventory['p25d_running'],$nxdnInventory['nxdnd_running'],$ysfInventory['ysfd_running'],$dstarInventory['dstard_running']]))>1) {
+    respond(['ok'=>false,'status_text'=>'ERROR: CONFLICTING NATIVE REFLECTOR OWNERS; TRANSITION BLOCKED'],409);
 }
 if (in_array($action, ['disconnect', 'connect'], true) && array_key_exists('lifecycle_generation', $request) &&
     (!is_string($request['lifecycle_generation']) || $request['lifecycle_generation'] !== LifecycleAuthority::current())) {

@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace App\Support;
 
+require_once __DIR__ . '/DeploymentContext.php';
+
 final class AppSession
 {
     public static function start(): void
@@ -18,11 +20,11 @@ final class AppSession
         ini_set('session.cookie_httponly', '1');
         ini_set('session.cookie_samesite', 'Lax');
 
-        session_name('ALLTUNE2DEVSESSID');
+        session_name(DeploymentContext::sessionName());
 
         session_set_cookie_params([
             'lifetime' => 0,
-            'path' => '/alltune2',
+            'path' => DeploymentContext::mount(),
             'domain' => '',
             'secure' => $isHttps,
             'httponly' => true,

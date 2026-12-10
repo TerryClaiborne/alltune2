@@ -1,12 +1,9 @@
 #!/usr/bin/env bash
 # AllTune2 M17D backend through configured public/private nodes.
-# WARNING: Temporarily interrupts the normal Analog_Bridge digital path.
-# This is the AllTune2 M17D service launcher; never run it manually.
-# Temporarily hands the configured Analog_Bridge USRP receive port to M17D.
-# Restores service and removes the temporary link on every ordinary exit.
+# Managed streaming launcher; restores verified native idle audio on exit.
 set -euo pipefail
 # M17D-CONFIG-DRIVEN-IDENTITY-20261125
-ROOT=/var/www/html/alltune2/m17d
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG="$ROOT/config/m17d.ini"
 source "$ROOT/../bin/alltune2-private-link.sh" || exit 1
 source "$ROOT/../bin/alltune2-m17-recovery.sh" || exit 1
@@ -41,18 +38,17 @@ fail(){ echo "STOP: $*" >&2; exit 1; }
 [[ -r "$CONFIG" ]] || fail "M17D config missing: $CONFIG"
 mapfile -d '' -t fields < <(m17_read_config_fields "$CONFIG" \
   identity.callsign private_node.mynode private_node.private_node \
-  private_node.asterisk_bin private_node.analog_bridge_service \
+  private_node.asterisk_bin \
   'native_audio.usrp_host|usrp.host' 'native_audio.usrp_listen_port|usrp.listen_port' \
   'native_audio.usrp_send_port|usrp.send_port')
-[[ ${#fields[@]} -eq 8 ]] || fail 'M17D configuration snapshot failed'
+[[ ${#fields[@]} -eq 7 ]] || fail 'M17D configuration snapshot failed'
 CALLSIGN=${fields[0]}
 NODE=${fields[1]}
 PRIVATE=${fields[2]}
 AST=${fields[3]:-/usr/sbin/asterisk}
-SERVICE=${fields[4]:-analog_bridge}
-USRP_HOST=${fields[5]}
-USRP_LISTEN_PORT=${fields[6]}
-USRP_SEND_PORT=${fields[7]}
+USRP_HOST=${fields[4]}
+USRP_LISTEN_PORT=${fields[5]}
+USRP_SEND_PORT=${fields[6]}
 unset fields
 
 CALLSIGN="${CALLSIGN^^}"
@@ -68,9 +64,6 @@ CALLSIGN="${CALLSIGN^^}"
 
 [[ -x "$AST" ]] ||
   fail "M17 Asterisk binary missing or invalid: $AST"
-
-[[ -n "$SERVICE" ]] ||
-  fail "M17 analog_bridge_service missing in $CONFIG"
 
 [[ "$USRP_HOST" == "127.0.0.1" ]] ||
   fail "M17 USRP host must currently be 127.0.0.1"
@@ -103,26 +96,21 @@ single_socket_owner(){
  rest=${owner#*pid=}
  [[ "$rest" != *pid=* ]]
 }
-bridge_owns_port(){
- local owner
- owner=$(port_owner) || return 1
- single_socket_owner "$owner" '"Analog_Bridge"'
-}
 private_link_absent(){
  [[ "$(private_link_state "$AST" "$NODE" "$PRIVATE")" == absent &&
     "$(private_link_state "$AST" "$PRIVATE" "$NODE")" == absent ]]
 }
-# Only the launcher that released Analog Bridge may restore it on exit.
+# Only the launcher holding the matching recovery record may finish it.
 # Never restart it over a different owner or on an unavailable observation.
 restore_audio_path(){
- m17_restore_audio_path "$SERVICE" "$CONFIG"
+ m17_restore_audio_path "$CONFIG"
 }
 cleanup(){
  local status=$? absent=false resume=false forced=false oldchild="$child"
  trap - EXIT INT TERM
  if [[ -n "$oldchild" ]] && m17_retune_requested "$CONFIG" "$oldchild"; then resume=true; fi
- echo '=== RESTORE EXISTING DIGITAL AUDIO PATH ==='
- # Retire audio before relinquishing the private link or restoring the bridge.
+ echo '=== VERIFY NATIVE IDLE AUDIO PATH ==='
+ # Retire audio before relinquishing the private link or verifying idle audio.
  if [[ -n "$child" ]]; then
   kill -TERM "$child" 2>/dev/null || true
   for _ in {1..20}; do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
@@ -140,8 +128,10 @@ cleanup(){
  fi
  if ((handoff)); then
   if ((linked)); then
-   # The runner attempted this link, so only it may request its removal.
-   if m17_recovery_matches "$CONFIG" && m17_private_link_retire "$AST" "$NODE" "$PRIVATE"; then
+   # Never retire a link if another owner or an uncertain audio path exists.
+   if m17_recovery_matches "$CONFIG" &&
+      [[ "$(/usr/bin/python3 "$ROOT/../bin/alltune2-dmr-process.py" dmr-presence)" == absent ]] &&
+      m17_native_audio_idle "$CONFIG" && m17_private_link_retire "$AST" "$NODE" "$PRIVATE"; then
     absent=true
    fi
   elif private_link_absent; then
@@ -151,7 +141,7 @@ cleanup(){
    echo 'CRITICAL: Private link absence not verified; audio recovery withheld' >&2
    status=1
   elif [[ "$resume" == true && "$forced" == false && "$status" -eq 0 ]] &&
-       m17_recovery_matches "$CONFIG" && m17_bridge_released "$SERVICE"; then
+       m17_recovery_matches "$CONFIG" && m17_native_audio_idle "$CONFIG"; then
    echo '=== VERIFIED M17 RETUNE: AUDIO PATH RELEASED, RECOVERY OBLIGATION RETAINED ==='
   elif ! m17_recovery_matches "$CONFIG"; then
    echo "CRITICAL: Recovery configuration changed; audio recovery withheld" >&2
@@ -178,37 +168,19 @@ flock -n 9 || fail 'Another M17 streaming service is running'
 [[ -x "$BIN" ]] || fail "M17D binary missing: $BIN"
 [[ -r "$CONFIG" ]] || fail "M17D config missing: $CONFIG"
 [[ "$(sha256sum "$BIN" | awk '{print $1}')" == "$EXPECTED_SHA256" ]] || fail "M17D binary hash mismatch; no live start"
-[[ -f /etc/asterisk/rpt.conf ]] || fail 'Missing rpt.conf'
-# Require valid configured public/private local node definitions.
-# ASL3 installations may use an explicit local IAX port (for example 4568)
-# or omit the port, so do not hard-code a node-specific IAX registration form.
-node_registration_present() {
- local check_node="$1"
- grep -Eq "^[[:space:]]*${check_node}[[:space:]]*=[[:space:]]*radio@127\\.0\\.0\\.1(:[0-9]+)?/${check_node},NONE([[:space:]]*(;.*)?)?$" /etc/asterisk/rpt.conf
-}
-
-node_registration_present "$NODE" || fail "$NODE local registration not found"
-node_registration_present "$PRIVATE" || fail "$PRIVATE local registration not found"
-grep -Fqx "rxchannel = USRP/$USRP_HOST:$USRP_LISTEN_PORT:$USRP_SEND_PORT" /etc/asterisk/rpt.conf || fail "$PRIVATE USRP configuration differs"
+[[ "$USRP_HOST" == 127.0.0.1 ]] || fail 'Native USRP must be loopback'
+private_audio_plan verify /etc/asterisk/rpt.conf --main "$NODE" --private "$PRIVATE" --listen "$USRP_LISTEN_PORT" --peer "$USRP_SEND_PORT" || fail 'Configured private node or USRP endpoint not verified'
 private_node_idle_verified "$AST" "$PRIVATE" || fail 'Private node idle state unverified'
 other=$(/usr/bin/python3 "$ROOT/../bin/alltune2-dmr-process.py" dmr-presence) || fail 'DMR process observation unavailable'
 [[ "$other" == absent ]] || fail 'Another native DMR owner or recovery obligation exists'
 if [[ "$RESUME" == resume ]]; then
  m17_recovery_matches "$CONFIG" || fail 'M17 retune recovery record does not match configuration'
  ! m17_retune_exists || fail 'M17 retune request still pending'
- m17_bridge_released "$SERVICE" || fail 'M17 retune audio path not released'
- if [[ "$(m17_recovery_scope "$CONFIG")" == dmr ]]; then
-  for unit in mmdvm_bridge md380-emu; do
-   state=$(systemctl is-active "$unit" 2>/dev/null) || :
-   [[ "$state" == inactive ]] || fail 'DMR-scoped legacy service not inactive'
-  done
- fi
+ m17_native_audio_idle "$CONFIG" || fail 'M17 retune audio path not released'
 else
  ! m17_recovery_exists && ! m17_retune_exists || fail 'Unfinished M17 recovery obligation'
- systemctl is-active --quiet "$SERVICE" || fail 'Analog_Bridge not active before handoff'
- bridge_owns_port || fail "Analog_Bridge does not own UDP $USRP_LISTEN_PORT"
+ m17_native_audio_idle "$CONFIG" || fail 'Native idle audio path unverified'
 fi
-ss -uanpH | grep -E ":${USRP_SEND_PORT}[[:space:]].*asterisk" >/dev/null || fail "Asterisk does not own USRP receive port $USRP_SEND_PORT"
 private_link_absent || fail "Private link absence not verified"
 m17_link_ready_clear || fail 'Previous launcher certificate could not be cleared'
 trap cleanup EXIT
@@ -219,17 +191,12 @@ if [[ "$RESUME" == resume ]]; then
  handoff=1
  echo '=== REUSE RELEASED M17 AUDIO PATH ==='
 else
- echo "=== RELEASE ANALOG_BRIDGE USRP $USRP_LISTEN_PORT ==="
- scope=m17
- if [[ "$SERVICE" == analog_bridge ]]; then scope=dmr; fi
- m17_recovery_begin "$CONFIG" "$scope" || fail "M17 recovery record already exists or cannot be created"
+ echo '=== RECORD NATIVE AUDIO OWNERSHIP ==='
+ m17_recovery_begin "$CONFIG" dmr || fail 'M17 recovery record already exists or cannot be created'
  handoff=1
- m17_release_legacy_services "$CONFIG" "$SERVICE" || fail 'Legacy audio release unverified'
 fi
-for _ in {1..25}; do owner=$(port_owner) || fail "USRP observation unavailable"; [[ -z "$owner" ]] && break; sleep 0.2; done
-owner=$(port_owner) || fail "USRP observation unavailable"
-[[ -z "$owner" ]] || fail "USRP port $USRP_LISTEN_PORT still occupied; no M17 launch"
-echo '=== START DIRECT M17D USRP BRIDGE ==='
+m17_native_audio_idle "$CONFIG" || fail 'Native idle audio path unverified; no M17 launch'
+echo '=== START DIRECT M17D USRP AUDIO ==='
 stdbuf -oL -eL "$BIN" --live-usrp-qso --host "$HOST" --port "$PORT" --module "$MODULE" --callsign "$CALLSIGN" --destination "$DESTINATION" --config "$CONFIG" &
 child=$!
 for _ in {1..30}; do
@@ -240,6 +207,7 @@ for _ in {1..30}; do
 done
 owner=$(port_owner) || fail "USRP observation unavailable"
 single_socket_owner "$owner" "pid=$child," || fail "M17D child does not exclusively own UDP $USRP_LISTEN_PORT"
+/usr/bin/python3 "$ROOT/../bin/alltune2-dmr-process.py" verify-native-audio "$CONFIG" peer || fail "Native Asterisk peer ownership unverified"
 echo "=== $NODE -> $PRIVATE TRANSCEIVE LINK ==="
 linked=1
 "$AST" -rx "rpt cmd $NODE ilink 3 $PRIVATE"
@@ -253,5 +221,5 @@ wait "$child"
 result=$?
 set -e
 child=''
-if ((result)); then echo "M17D bridge returned $result" >&2; exit "$result"; fi
-echo 'M17 streaming session completed; restoring prior audio path.'
+if ((result)); then echo "M17D backend returned $result" >&2; exit "$result"; fi
+echo 'M17 streaming session completed; verifying idle audio path.'

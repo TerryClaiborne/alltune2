@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+use App\Support\DeploymentContext;
+
 require_once dirname(__DIR__) . '/app/Support/AppSession.php';
 \App\Support\AppSession::start();
 
@@ -24,10 +26,8 @@ $nodeStatsUrl = $myNode !== ''
     ? 'https://stats.allstarlink.org/stats/' . rawurlencode($myNode)
     : 'https://stats.allstarlink.org/';
 
-$dvswitchCockpitDir = dirname(__DIR__, 2) . '/dvswitch_cockpit';
-$dvswitchHref = is_dir($dvswitchCockpitDir)
-    ? '/dvswitch_cockpit/'
-    : '/dvswitch/';
+$dvswitchCockpitDir = dirname(DeploymentContext::hardwareRoot()) . '/dvswitch_cockpit';
+$cockpitAvailable = is_file($dvswitchCockpitDir . '/index.php');
 
 $dvSwitchNode = trim((string) $config->get('DVSWITCH_NODE', ''));
 $hasRealMyNode = !is_placeholder_config_value($myNode);
@@ -35,15 +35,18 @@ $hasRealDvSwitchNode = !is_placeholder_config_value($dvSwitchNode);
 $dstarAvailable = $hasRealMyNode
     && $hasRealDvSwitchNode
     && config_flag_enabled($config, 'DSTAR_ENABLED')
-    && is_file('/opt/MMDVM_Bridge/dvswitch.sh');
+    && is_file(dirname(__DIR__) . '/bin/alltune2-reflector-request.py')
+    && is_file(dirname(__DIR__) . '/dstard/config/dstard.ini');
 $p25Available = $hasRealMyNode
     && $hasRealDvSwitchNode
     && config_flag_enabled($config, 'P25_ENABLED')
-    && is_file('/opt/MMDVM_Bridge/dvswitch.sh');
+    && is_file(dirname(__DIR__) . '/bin/alltune2-reflector-request.py')
+    && is_file(dirname(__DIR__) . '/p25d/config/p25d.ini');
 $nxdnAvailable = $hasRealMyNode
     && $hasRealDvSwitchNode
     && config_flag_enabled($config, 'NXDN_ENABLED')
-    && is_file('/opt/MMDVM_Bridge/dvswitch.sh');
+    && is_file(dirname(__DIR__) . '/bin/alltune2-reflector-request.py')
+    && is_file(dirname(__DIR__) . '/nxdnd/config/nxdnd.ini');
 
 function e(mixed $value): string
 {
@@ -213,7 +216,7 @@ function favorites_sort_url(string $key, string $currentKey, string $currentDire
 {
     $nextDirection = ($key === $currentKey && $currentDirection === 'asc') ? 'desc' : 'asc';
 
-    return '/alltune2/public/favorites.php?sort=' . rawurlencode($key) . '&dir=' . rawurlencode($nextDirection);
+    return DeploymentContext::url('/public/favorites.php?sort=') . rawurlencode($key) . '&dir=' . rawurlencode($nextDirection);
 }
 
 function favorites_sort_indicator(string $key, string $currentKey, string $currentDirection): string
@@ -245,17 +248,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$authCanWrite) {
             $mode = $row['mode'];
             if (($mode === 'DSTAR' && !$dstarAvailable) || ($mode === 'P25' && !$p25Available)
                 || ($mode === 'NXDN' && !$nxdnAvailable)) {
-                throw new \InvalidArgumentException('This digital mode must be enabled in config.ini and the DVSwitch script available.');
+                throw new \InvalidArgumentException('This digital mode must be enabled in config.ini and its native backend configured.');
             }
             $store->save($row, trim((string) ($_POST['edit_id'] ?? '')), (string) ($_POST['revision'] ?? ''), false);
-            header('Location: /alltune2/public/favorites.php?saved=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
+            header('Location: ' . DeploymentContext::url('/public/favorites.php?saved=1&sort=') . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
             exit;
         }
         if ($action === 'remove_selected' || $action === 'remove_one') {
             $ids = $action === 'remove_selected' ? ($_POST['remove_ids'] ?? []) : [trim((string) ($_POST['remove_id'] ?? ''))];
             if (!is_array($ids) || $ids === [] || $ids === ['']) throw new \InvalidArgumentException('No favorites selected.');
             $store->remove(array_map('strval', $ids), (string) ($_POST['revision'] ?? ''));
-            header('Location: /alltune2/public/favorites.php?removed=1&sort=' . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
+            header('Location: ' . DeploymentContext::url('/public/favorites.php?removed=1&sort=') . rawurlencode($favoriteSortKey) . '&dir=' . rawurlencode($favoriteSortDirection));
             exit;
         }
     } catch (\InvalidArgumentException | \RuntimeException $error) {
@@ -344,13 +347,16 @@ if ($nxdnAvailable || $formMode === 'NXDN') {
 }
 
 $navItems = [
-    ['label' => 'Dashboard', 'href' => '/alltune2/public/index.php', 'active' => false],
-    ['label' => 'Favorites', 'href' => '/alltune2/public/favorites.php', 'active' => true],
+    ['label' => 'Dashboard', 'href' => DeploymentContext::url('/public/index.php'), 'active' => false],
+    ['label' => 'Favorites', 'href' => DeploymentContext::url('/public/favorites.php'), 'active' => true],
     ['label' => 'Node Stats', 'href' => $nodeStatsUrl, 'active' => false, 'target' => '_blank'],
-    ['label' => 'DVSwitch', 'href' => $dvswitchHref, 'active' => false, 'target' => '_blank'],
 ];
 
-if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
+if ($cockpitAvailable) {
+    $navItems[] = ['label' => 'Cockpit', 'href' => '/dvswitch_cockpit/', 'active' => false, 'target' => '_blank'];
+}
+
+if (is_file(dirname(DeploymentContext::hardwareRoot()) . '/allstar_view/public/index.php')) {
     $navItems[] = ['label' => 'AllStar View', 'href' => '/allstar_view/public/', 'active' => false, 'target' => '_blank'];
 }
 ?>
@@ -370,7 +376,7 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
             }
         }());
     </script>
-    <link rel="stylesheet" href="/alltune2/public/assets/css/style.css">
+    <link rel="stylesheet" href="<?= htmlspecialchars(DeploymentContext::url('/public/assets/css/style.css'), ENT_QUOTES, 'UTF-8') ?>">
     <style>
         .favorites-page-stack {
             display: grid;
@@ -1467,10 +1473,10 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
                     <span class="auth-pill auth-pill-normal">Normal Mode</span>
                 <?php elseif ($authLoggedIn): ?>
                     <span class="auth-pill auth-pill-signed-in">Signed In</span>
-                    <a class="auth-link" href="/alltune2/public/logout.php">Logout</a>
+                    <a class="auth-link" href="<?= htmlspecialchars(DeploymentContext::url('/public/logout.php'), ENT_QUOTES, 'UTF-8') ?>">Logout</a>
                 <?php else: ?>
                     <span class="auth-pill auth-pill-view-only">View Only</span>
-                    <a class="auth-link" href="/alltune2/public/login.php">Login</a>
+                    <a class="auth-link" href="<?= htmlspecialchars(DeploymentContext::url('/public/login.php'), ENT_QUOTES, 'UTF-8') ?>">Login</a>
                 <?php endif; ?>
             </div>
         </div>
@@ -1577,7 +1583,7 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
                         <?php if ($editFavorite): ?>
                             <a
                                 class="btn favorite-cancel-button"
-                                href="/alltune2/public/favorites.php?sort=<?= e(rawurlencode($favoriteSortKey)) ?>&dir=<?= e(rawurlencode($favoriteSortDirection)) ?>"
+                                href="<?= htmlspecialchars(DeploymentContext::url('/public/favorites.php'), ENT_QUOTES, 'UTF-8') ?>?sort=<?= e(rawurlencode($favoriteSortKey)) ?>&dir=<?= e(rawurlencode($favoriteSortDirection)) ?>"
                                 title="Cancel editing and clear the form"
                             >Cancel</a>
                         <?php endif; ?>
@@ -1648,7 +1654,7 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
                         <?php else: ?>
                             <?php foreach ($favorites as $favorite): ?>
                                 <?php
-                                    $editUrl = '/alltune2/public/favorites.php?edit=' . rawurlencode((string) $favorite['id'])
+                                    $editUrl = DeploymentContext::url('/public/favorites.php?edit=') . rawurlencode((string) $favorite['id'])
                                         . '&revision=' . rawurlencode($favorite['revision'])
                                         . '&sort=' . rawurlencode($favoriteSortKey)
                                         . '&dir=' . rawurlencode($favoriteSortDirection);
@@ -1707,7 +1713,7 @@ if (is_file(dirname(__DIR__, 2) . '/allstar_view/public/index.php')) {
     </main>
 </div>
 
-    <script src="/alltune2/public/assets/js/theme.js"></script>
+    <script src="<?= htmlspecialchars(DeploymentContext::url('/public/assets/js/theme.js'), ENT_QUOTES, 'UTF-8') ?>"></script>
     <script>
         (function () {
             const mode = document.getElementById('favorite-mode');

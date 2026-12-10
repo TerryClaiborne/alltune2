@@ -85,61 +85,18 @@ dmr_port_owner() {
   awk -v port="$port" '$4 ~ (":" port "$")' <<< "$sockets"
 }
 
-dmr_bridge_socket() {
-  local owner="$1" rest
-  [[ "$owner" != *$'\n'* && "$owner" == *'"Analog_Bridge"'* && "$owner" == *pid=* ]] || return 1
-  rest=${owner#*pid=}
-  [[ "$rest" != *pid=* ]]
+# Keep the acknowledged DMR fast path, but require the same idle audio
+# contract as the reflector controllers. No external service manipulation.
+dmr_peer_verified() {
+  /usr/bin/python3 "$APP_DIR/bin/alltune2-dmr-process.py" verify-native-audio "$CFG_FILE" peer
 }
 
 dmr_recovery_permitted() {
-  local owner
-  owner=$(dmr_port_owner) || return 1
-  [[ -z "$owner" ]] || dmr_bridge_socket "$owner"
+  /usr/bin/python3 "$APP_DIR/bin/alltune2-dmr-process.py" verify-native-audio "$CFG_FILE" idle
 }
 
-dmr_restore_audio() {
-  local owner deadline
-  owner=$(dmr_port_owner) || return 1
-  if [[ -n "$owner" ]]; then
-    dmr_bridge_socket "$owner" || return 1
-    systemctl is-active --quiet analog_bridge || return 1
-  fi
-  systemctl stop mmdvm_bridge >/dev/null 2>&1 || return 1
-  systemctl start md380-emu >/dev/null 2>&1 || return 1
-  if [[ -z "$owner" ]]; then
-    # Recheck before starting: never restore over another observed owner.
-    dmr_recovery_permitted || return 1
-    systemctl start analog_bridge >/dev/null 2>&1 || return 1
-  fi
-  deadline=$((SECONDS+12))
-  while ((SECONDS < deadline)); do
-    owner=$(dmr_port_owner) || return 1
-    if dmr_bridge_socket "$owner" && systemctl is-active --quiet analog_bridge && systemctl is-active --quiet md380-emu; then
-      return 0
-    fi
-    [[ -z "$owner" ]] || dmr_bridge_socket "$owner" || return 1
-    sleep 0.25
-  done
-  return 1
-}
-
-dmr_prepare_native_audio() {
-  local owner interval="${DMR_PORT_RELEASE_INTERVAL:-0.1}"
-  # Validate the configured port and observe ownership before any service change.
-  dmr_recovery_permitted || return 1
-  if ! systemctl stop mmdvm_bridge >/dev/null 2>&1 ||
-     ! systemctl stop analog_bridge >/dev/null 2>&1 ||
-     ! systemctl stop md380-emu >/dev/null 2>&1; then
-    return 1
-  fi
-  for _ in {1..20}; do
-    if ! owner=$(dmr_port_owner); then break; fi
-    [[ -n "$owner" ]] || return 0
-    sleep "$interval"
-  done
-  return 1
-}
+dmr_restore_audio() { dmr_recovery_permitted; }
+dmr_prepare_native_audio() { dmr_recovery_permitted; }
 
 # Publish the existing lifecycle marker before touching the audio path. A
 # failed write must prevent startup; a crash must not erase the obligation.
@@ -215,7 +172,7 @@ dmr_status_json() {
   if [[ -z "$pid" && -e "$STATE_FILE" ]]; then pending=true; fi
   python3 - "$running_key" "$config_file" "$ok" "$action" "$message" "$active" \
     "$target" "$pid" "$verified" "$slot" "$matches" "$link" "$pending" \
-    "$(service_state mmdvm_bridge)" "$(service_state analog_bridge)" \
+    "" "" \
     "$STATE_FILE" "$PID_FILE" "$LOG_FILE" <<'PY_STATUS'
 import json, sys
 (key, config, ok, action, message, active, target, pid, verified, slot,
@@ -278,11 +235,6 @@ if changed:
         if os.path.exists(temp):
             os.unlink(temp)
 PY_INI
-}
-
-service_state() {
-  local name="$1"
-  systemctl is-active "$name" 2>/dev/null || true
 }
 
 read_ini_value() {
@@ -365,14 +317,6 @@ dmr_same_private_nodes() {
   done
 }
 
-dmr_bridges_inactive() {
-  local service status
-  for service in mmdvm_bridge analog_bridge md380-emu; do
-    status=$(systemctl is-active "$service" 2>/dev/null) || :
-    [[ "$status" == inactive ]] || return 1
-  done
-}
-
 # A process ID alone does not prove that native audio initialization succeeded.
 # Observe the configured USRP listener; refuse foreign or ambiguous owners.
 wait_for_native_usrp_ready() {
@@ -384,6 +328,7 @@ wait_for_native_usrp_ready() {
       dmr_exact_socket_owner "$owner" "$pid" || return 1
       observed=$(find_pid) || return 1
       [[ "$observed" == "$pid" ]] || return 1
+      dmr_peer_verified || return 1
       return 0
     fi
     sleep 0.10
@@ -473,10 +418,7 @@ dmr_usrp_quiet() {
 }
 
 dmr_native_handoff_released() {
-  local owner
-  dmr_bridges_inactive || return 1
-  owner=$(dmr_port_owner) || return 1
-  [[ -z "$owner" ]]
+  dmr_recovery_permitted
 }
 
 dmr_native_handoff_idle() {
@@ -639,7 +581,7 @@ dmr_handoff_to() {
   [[ ! -e /run/alltune2-m17-recovery.sha256 && ! -L /run/alltune2-m17-recovery.sha256 && ! -e /run/alltune2-m17-retune-handoff && ! -L /run/alltune2-m17-retune-handoff ]] || fail_json handoff 'M17 recovery obligation exists.'
   owner=$(dmr_port_owner) || fail_json handoff 'USRP observation failed.'
   dmr_exact_socket_owner "$owner" "$pid" || fail_json handoff 'Source USRP ownership not exclusive.'
-  dmr_bridges_inactive || fail_json handoff 'Legacy services not verified inactive.'
+  dmr_peer_verified || fail_json handoff 'Native peer ownership unverified.'
   dmr_other_inactive "$destination" || fail_json handoff 'Destination is not verified inactive.'
 
   # Prefer retention only when the direct pair and USRP state are observable.
@@ -700,7 +642,7 @@ dmr_wait_m17_handoff_idle() {
 }
 
 # Native DMR -> M17: validate both endpoints BEFORE retiring the source.
-# Keep all legacy services inactive. Transfer exactly one root recovery marker
+# Transfer exactly one root recovery marker
 # by same-directory rename, so interruption never loses the duty to restore.
 dmr_handoff_to_m17() {
   local source="$1" target="$2" runtime pid owner other digest preflight
@@ -711,10 +653,9 @@ dmr_handoff_to_m17() {
   [[ -x "$m17_helper" && -r "$m17_cfg" && -r "$runtime" ]] || dmr_handoff_unavailable
   dmr_same_native_endpoint "$CFG_FILE" "$runtime" && dmr_same_native_endpoint "$runtime" "$m17_cfg" &&
     dmr_same_private_nodes "$runtime" "$m17_cfg" || dmr_handoff_unavailable
-  local service ast
-  service=$(read_ini_value private_node analog_bridge_service "$m17_cfg") || dmr_handoff_unavailable
+  local ast
   ast=$(read_ini_value private_node asterisk_bin "$m17_cfg") || dmr_handoff_unavailable
-  [[ "${service:-analog_bridge}" == analog_bridge && "${ast:-/usr/sbin/asterisk}" == /usr/sbin/asterisk ]] || dmr_handoff_unavailable
+  [[ "${ast:-/usr/sbin/asterisk}" == /usr/sbin/asterisk ]] || dmr_handoff_unavailable
   preflight=$("$m17_helper" preflight "$target") || fail_json handoff 'M17 destination preflight failed.'
   python3 -c 'import json,sys; x=json.load(sys.stdin); sys.exit(not (x.get("ok") is True and x.get("target")==sys.argv[1]))' "$target" <<< "$preflight" || fail_json handoff 'M17 destination unavailable; current network unchanged.'
   [[ -f "$STATE_FILE" && ! -L "$STATE_FILE" && ! -e "$m17_marker" && ! -L "$m17_marker" ]] || fail_json handoff 'Recovery marker unverified.'
@@ -727,7 +668,7 @@ dmr_handoff_to_m17() {
   done
   dmr_other_inactive m17d || fail_json handoff 'M17 is not idle.'
   owner=$(dmr_port_owner) || fail_json handoff 'USRP observation failed.'
-  dmr_exact_socket_owner "$owner" "$pid" && dmr_bridges_inactive || fail_json handoff 'Native audio ownership unverified.'
+  dmr_exact_socket_owner "$owner" "$pid" && dmr_peer_verified || fail_json handoff 'Native audio ownership unverified.'
   # M17's stricter private-node isolation must be proven before stopping.
   private_link_established /usr/sbin/asterisk "$(read_mynode)" "$(read_private_node)" OUT &&
     private_link_established /usr/sbin/asterisk "$(read_private_node)" "$(read_mynode)" IN || dmr_handoff_unavailable

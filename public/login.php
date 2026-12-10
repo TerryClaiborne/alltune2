@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+use App\Support\DeploymentContext;
+
 require_once dirname(__DIR__) . '/app/Support/AppSession.php';
 \App\Support\AppSession::start();
 
@@ -25,7 +27,7 @@ $message = '';
 $error = '';
 
 if (!$auth->isEnabled()) {
-    $message = 'Web login is disabled. AllTune2 is running in normal mode. To enable login, run sudo php /var/www/html/alltune2/tools/alltune2_set_admin_password.php on the node.';
+    $message = 'Web login is disabled. AllTune2 is running in normal mode. To enable login, run sudo php ' . dirname(__DIR__) . '/tools/alltune2_set_admin_password.php on the node.';
 } elseif ($auth->isLoggedIn()) {
     $message = 'You are already signed in.';
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST') {
@@ -35,7 +37,7 @@ if (!$auth->isEnabled()) {
     if (!\App\Support\AppCsrf::validateRequest()) {
         $error = 'Security check failed. Refresh the page and try again.';
     } elseif ($auth->login($username, $password)) {
-        header('Location: /alltune2/public/');
+        header('Location: ' . DeploymentContext::url('/public/'));
         exit;
     }
 
@@ -202,7 +204,7 @@ if (!$auth->isEnabled()) {
         <?php endif; ?>
 
         <?php if ($auth->isEnabled() && !$auth->isLoggedIn()): ?>
-            <form method="post" action="/alltune2/public/login.php">
+            <form method="post" action="<?= htmlspecialchars(DeploymentContext::url('/public/login.php'), ENT_QUOTES, 'UTF-8') ?>">
                 <?= \App\Support\AppCsrf::inputHtml() ?>
 <label for="password">Admin password</label>
                 <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
@@ -211,7 +213,7 @@ if (!$auth->isEnabled()) {
         <?php endif; ?>
 
         <div class="links">
-            <a class="button" href="/alltune2/public/">Back to Dashboard</a>
+            <a class="button" href="<?= htmlspecialchars(DeploymentContext::url('/public/'), ENT_QUOTES, 'UTF-8') ?>">Back to Dashboard</a>
         </div>
     </main>
 </body>

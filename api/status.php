@@ -9,8 +9,14 @@ require_once dirname(__DIR__) . '/app/Support/StatusHelperCache.php';
 require_once dirname(__DIR__) . '/app/Support/FavoritesStore.php';
 
 require_once dirname(__DIR__) . '/app/Support/LifecycleAuthority.php';
+require_once dirname(__DIR__) . '/app/Support/ReflectorNative.php';
 
 use App\Support\LifecycleAuthority;
+use App\Support\DeploymentContext;
+use App\Support\P25Native;
+use App\Support\NxdnNative;
+use App\Support\YsfNative;
+use App\Support\DstarNative;
 use App\Support\Config;
 use App\Support\StatusHelperCache;
 
@@ -166,57 +172,6 @@ function config_flag_enabled(Config $config, string $key): bool
     return in_array($value, ['1', 'true', 'yes', 'on', 'enabled'], true);
 }
 
-function external_dvswitch_runtime_status(): array
-{
-    $log = '/var/log/dvswitch/Analog_Bridge.log';
-    $mode = '';
-    $target = '';
-
-    if (is_readable($log)) {
-        $output = shell_run('/usr/bin/tail -n 3000 ' . escapeshellarg($log));
-
-        foreach (preg_split('/\R/', $output) ?: [] as $line) {
-            $line = trim((string) $line);
-
-            if (preg_match('/Setting mode to\s+([A-Z0-9_-]+)/i', $line, $matches) === 1) {
-                $nextMode = normalize_mode((string) $matches[1]);
-                if ($nextMode !== $mode) {
-                    $target = '';
-                }
-                $mode = $nextMode;
-                continue;
-            }
-
-            if (preg_match('/\bambeMode\s*=\s*([A-Z0-9_-]+)/i', $line, $matches) === 1) {
-                $nextMode = normalize_mode((string) $matches[1]);
-                if ($nextMode !== $mode) {
-                    $target = '';
-                }
-                $mode = $nextMode;
-                continue;
-            }
-
-            if (preg_match('/\btxTg\s*[=:]+\s*([A-Za-z0-9._:-]+)/i', $line, $matches) === 1) {
-                $target = trim((string) $matches[1]);
-                continue;
-            }
-
-            if ($target === '' && preg_match('/\bdst=([A-Za-z0-9._:-]+)/i', $line, $matches) === 1) {
-                $target = trim((string) $matches[1]);
-            }
-        }
-    }
-
-    if (!in_array($mode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true)) {
-        return ['mode' => '', 'target' => ''];
-    }
-
-    if ($target === '0') {
-        $target = '';
-    }
-
-    return ['mode' => $mode, 'target' => $target];
-}
 
 function load_favorites_file(string $path): array
 {
@@ -1135,26 +1090,79 @@ function managed_session_needs_configured_private_node(
         );
 }
 
-// Read the route identity and generation under one nonblocking observation.
-// A status poll never acquires exclusive authority or writes the route record.
-$legacySnapshot = LifecycleAuthority::withObservation(static function (?string $generation): ?array {
+// Read the native status and pre-upgrade safety fence under one nonblocking observation.
+$nativeSnapshot = LifecycleAuthority::withObservation(static function (?string $generation): ?array {
     if ($generation === null) return null;
-    try {
-        return ['generation' => $generation, 'route' => LifecycleAuthority::readLegacyRoute(LifecycleAuthority::directory())];
-    } catch (RuntimeException $e) {
-        return ['generation' => null, 'route' => null, 'invalid' => true];
-    }
+    return ['generation' => $generation,
+        'migration_blocked' => !LifecycleAuthority::migrationRouteClear(LifecycleAuthority::directory()),
+        'p25' => P25Native::observation(), 'nxdn' => NxdnNative::observation(),
+        'ysf' => YsfNative::observation(), 'dstar' => DstarNative::observation()];
 });
-$legacyRecordInvalid = !empty($legacySnapshot['invalid']);
+$migrationBlocked = !empty($nativeSnapshot['migration_blocked']);
 $originalStatusSession = $_SESSION;
-if ($legacyRecordInvalid) {
-    $_SESSION = LifecycleAuthority::overlayLegacyRoute($_SESSION, ['phase' => 'idle', 'mode' => '', 'target' => '', 'grace_until' => 0]);
-    $_SESSION['last_status'] = 'ERROR: SHARED LEGACY ROUTE STATE INVALID';
-} elseif (is_array($legacySnapshot)) {
-    $_SESSION = LifecycleAuthority::overlayLegacyRoute($_SESSION, $legacySnapshot['route']);
+if ($migrationBlocked) {
+    $_SESSION['last_status'] = 'ERROR: PRE-UPGRADE ROUTE NOT RETIRED; TRANSITION BLOCKED';
+}
+unset($_SESSION['legacy_cleanup_pending']);
+$p25Observation=$nativeSnapshot['p25']??null;
+$p25ObservationMissing = $p25Observation === null && is_file(dirname(__DIR__).'/p25d/config/p25d.ini');
+
+if (is_array($p25Observation) && $p25Observation['phase']==='active') {
+    $_SESSION['managed_dvswitch_mode']='P25'; $_SESSION['managed_dvswitch_target']=$p25Observation['target'];
+    $_SESSION['dvswitch_autoloaded']=true;
+    if (!in_array($_SESSION['last_mode']??'', ['ASL','ECHO'],true)) {
+        $_SESSION['last_mode']='P25'; $_SESSION['last_target']=$p25Observation['target'];
+        $_SESSION['last_status']='CONNECTED: P25 TARGET '.$p25Observation['target'];
+    }
+}
+$nxdnObservation=$nativeSnapshot['nxdn']??null;
+$nxdnObservationMissing = $nxdnObservation === null && is_file(dirname(__DIR__).'/nxdnd/config/nxdnd.ini');
+$ysfObservation=$nativeSnapshot['ysf']??null;
+$ysfObservationMissing = $ysfObservation === null && is_file(dirname(__DIR__).'/ysfd/config/ysfd.ini');
+$dstarObservation=$nativeSnapshot['dstar']??null;
+$dstarObservationMissing = $dstarObservation === null && is_file(dirname(__DIR__).'/dstard/config/dstard.ini');
+if (!$migrationBlocked && !$p25ObservationMissing && !$nxdnObservationMissing &&
+    !$ysfObservationMissing && !$dstarObservationMissing &&
+    count(array_filter([$p25Observation,$nxdnObservation,$ysfObservation,$dstarObservation],
+        fn($o)=>is_array($o) && ($o['phase']??'')==='idle')) === 4) {
+    // Clear only old reflector UI hints, without touching unrelated direct links.
+    $_SESSION = LifecycleAuthority::clearReflectorSessionHints($_SESSION);
+}
+$reflectorTransition = count(array_filter([$p25Observation,$nxdnObservation,$ysfObservation,$dstarObservation],
+    fn($o)=>in_array($o['phase']??'', ['starting','stopping'], true)))>0;
+$reflectorConflict = count(array_filter([$p25Observation,$nxdnObservation,$ysfObservation,$dstarObservation],fn($o)=>($o['phase']??'')==='active'))>1;
+if ($reflectorConflict) {
+    $p25Observation=null; $nxdnObservation=null; $ysfObservation=null; $dstarObservation=null;
+    $_SESSION = LifecycleAuthority::clearReflectorSessionHints($originalStatusSession);
+    $_SESSION['last_status']='ERROR: CONFLICTING NATIVE REFLECTOR OWNERS';
+}
+
+if (is_array($nxdnObservation) && $nxdnObservation['phase']==='active') {
+    $_SESSION['managed_dvswitch_mode']='NXDN'; $_SESSION['managed_dvswitch_target']=$nxdnObservation['target'];
+    $_SESSION['dvswitch_autoloaded']=true;
+    if (!in_array($_SESSION['last_mode']??'', ['ASL','ECHO'],true)) {
+        $_SESSION['last_mode']='NXDN'; $_SESSION['last_target']=$nxdnObservation['target'];
+        $_SESSION['last_status']='CONNECTED: NXDN TARGET '.$nxdnObservation['target'];
+    }
+}
+if (is_array($ysfObservation) && $ysfObservation['phase']==='active') {
+    $_SESSION['managed_dvswitch_mode']='YSF'; $_SESSION['managed_dvswitch_target']=$ysfObservation['target'];
+    $_SESSION['dvswitch_autoloaded']=true;
+    if (!in_array($_SESSION['last_mode']??'', ['ASL','ECHO'],true)) {
+        $_SESSION['last_mode']='YSF'; $_SESSION['last_target']=$ysfObservation['target'];
+        $_SESSION['last_status']='CONNECTED: YSF TARGET '.$ysfObservation['target'];
+    }
+}
+if (is_array($dstarObservation) && $dstarObservation['phase']==='active') {
+    $_SESSION['managed_dvswitch_mode']='DSTAR'; $_SESSION['managed_dvswitch_target']=$dstarObservation['target'];
+    $_SESSION['dvswitch_autoloaded']=true;
+    if (!in_array($_SESSION['last_mode']??'', ['ASL','ECHO'],true)) {
+        $_SESSION['last_mode']='DSTAR'; $_SESSION['last_target']=$dstarObservation['target'];
+        $_SESSION['last_status']='CONNECTED: D-STAR TARGET '.$dstarObservation['target'];
+    }
 }
 $overlaidStatusSession = $_SESSION;
-$legacyRecoveryPending = $legacyRecordInvalid || !empty($_SESSION['legacy_cleanup_pending']);
+$legacyRecoveryPending = $migrationBlocked;
 $selectedMode = normalize_mode((string) ($_SESSION['selected_mode'] ?? 'BM'));
 $lastMode = normalize_mode((string) ($_SESSION['last_mode'] ?? ''));
 $lastTarget = trim((string) ($_SESSION['last_target'] ?? ''));
@@ -1224,9 +1232,9 @@ $helperPreferredKey = !empty($m17PriorityCache['active']) || !empty($m17Priority
 // All session-backed UI state has now been read. Release the lock before
 // Asterisk, AMI, log, Favorites, and any background cache scheduling so
 // connect/disconnect actions are never blocked by a status request.
-$observationGeneration = $legacySnapshot['generation'] ?? null;
+$observationGeneration = $nativeSnapshot['generation'] ?? null;
 $privateNodeGraceUntil = (float) ($_SESSION['private_node_grace_until'] ?? 0);
-// Persist original session preferences/tracking, not shared route identity.
+// Persist original session preferences/tracking, not observation-derived target hints.
 foreach (array_unique(array_merge(array_keys($originalStatusSession), array_keys($overlaidStatusSession))) as $key) {
     if (array_key_exists($key, $originalStatusSession) === array_key_exists($key, $overlaidStatusSession) &&
         ($originalStatusSession[$key] ?? null) === ($overlaidStatusSession[$key] ?? null)) continue;
@@ -1251,14 +1259,14 @@ $bmFallbackTarget = $dmrActiveTarget !== ''
     ? $dmrActiveTarget
     : ($managedDvSwitchMode === 'BM' ? $managedDvSwitchTarget : '');
 $bmDefaults = [
-    'available' => is_file('/var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh'),
+    'available' => is_file(DeploymentContext::hardwareRoot() . '/bmtd/alltune2-bmtd-helper.sh'),
     'ok' => $bmFallbackActive,
     'active' => $bmFallbackActive,
     'target' => $bmFallbackTarget,
     'message' => '',
     'stfu_running' => $bmFallbackActive,
     'bmtd_running' => $bmFallbackActive,
-    'mmdvm_bridge' => '',
+
     'pid' => '',
     'version' => '',
     'raw_output' => '',
@@ -1287,14 +1295,14 @@ $tgifFallbackTarget = $dmrActiveTarget !== ''
     ? $dmrActiveTarget
     : ($managedDvSwitchMode === 'TGIF' ? $managedDvSwitchTarget : '');
 $tgifDefaults = [
-    'available' => is_file(dirname(__DIR__) . '/tgif/alltune2-tgifd-helper.sh'),
+    'available' => is_file(DeploymentContext::hardwareRoot() . '/tgif/alltune2-tgifd-helper.sh'),
     'ok' => $tgifFallbackActive,
     'active' => $tgifFallbackActive,
     'target' => $tgifFallbackTarget,
     'message' => '',
     'tgif_running' => $tgifFallbackActive,
-    'mmdvm_bridge' => '',
-    'analog_bridge' => '',
+
+
     'pid' => '',
     'version' => '',
     'raw_output' => '',
@@ -1322,7 +1330,7 @@ $ipsc3Helper = $ipsc3Observation['data'] ?? [
     'active' => $ipsc3FallbackActive,
     'target' => $ipsc3FallbackActive ? ($managedDvSwitchTarget !== '' ? $managedDvSwitchTarget : $lastTarget) : '',
     'ipsc3d_running' => $ipsc3FallbackActive,
-    'analog_bridge' => '',
+
     'private_node_linked' => false,
     'pid' => '',
     'message' => '',
@@ -1491,34 +1499,6 @@ if ($privateNodeLinkChecked) {
     }
 }
 
-if (!$legacyRecoveryPending && $privateNodeLinked && $managedDvSwitchMode === '' && empty($m17Helper['active'])) {
-    $runtime = external_dvswitch_runtime_status();
-    $runtimeMode = normalize_mode((string) ($runtime['mode'] ?? ''));
-    $runtimeTarget = trim((string) ($runtime['target'] ?? ''));
-
-    if (in_array($runtimeMode, ['YSF', 'DSTAR', 'P25', 'NXDN'], true)) {
-        $managedDvSwitchMode = $runtimeMode;
-        $managedDvSwitchTarget = $runtimeTarget !== '' ? $runtimeTarget : 'Runtime detected';
-        $dvswitchLinkActive = true;
-        $lastMode = $runtimeMode;
-        $lastStatus = 'CONNECTED: ' . managed_digital_mode_label($runtimeMode) . ($runtimeTarget !== '' ? ' TARGET ' . $runtimeTarget : ' RUNTIME DETECTED');
-
-        if ($runtimeTarget !== '') {
-            $lastTarget = $runtimeTarget;
-            $pendingTarget = $runtimeTarget;
-        }
-
-        if ($runtimeMode === 'YSF') {
-            $ysfState = 'Connected: ' . $managedDvSwitchTarget;
-        } elseif ($runtimeMode === 'DSTAR') {
-            $dstarState = 'Connected: ' . $managedDvSwitchTarget;
-        } elseif ($runtimeMode === 'P25') {
-            $p25State = 'Connected: ' . $managedDvSwitchTarget;
-        } elseif ($runtimeMode === 'NXDN') {
-            $nxdnState = 'Connected: ' . $managedDvSwitchTarget;
-        }
-    }
-}
 $m17ActiveForPrivateLink = !empty($m17Helper['active']);
 if ($m17ActiveForPrivateLink) {
     $dvswitchLinkActive = true;
@@ -1573,10 +1553,14 @@ foreach ($allstarConnectedNodes as $link) {
 $bmActive = $dmrActiveNetwork === 'BM' || ($dmrNetwork === 'BM' && $dmrReady) || $bmReceive['active'];
 $tgifActive = $dmrActiveNetwork === 'TGIF' || ($dmrNetwork === 'TGIF' && $dmrReady) || $tgifd['active'];
 $ipsc3Active = !empty($ipsc3Helper['active']);
-$ysfActive = $managedDvSwitchMode === 'YSF' && $managedDvSwitchTarget !== '';
-$dstarActive = $managedDvSwitchMode === 'DSTAR' && $managedDvSwitchTarget !== '';
-$p25Active = $managedDvSwitchMode === 'P25' && $managedDvSwitchTarget !== '';
-$nxdnActive = $managedDvSwitchMode === 'NXDN' && $managedDvSwitchTarget !== '';
+$ysfActive = is_array($ysfObservation) && $ysfObservation['phase']==='active' && $managedDvSwitchMode==='YSF' && $managedDvSwitchTarget===$ysfObservation['target'];
+$ysfState=$ysfActive ? 'Connected: '.$ysfObservation['target'] : 'Idle';
+$dstarActive = is_array($dstarObservation) && $dstarObservation['phase']==='active' && $managedDvSwitchMode==='DSTAR' && $managedDvSwitchTarget===$dstarObservation['target'];
+$dstarState=$dstarActive ? 'Connected: '.$dstarObservation['target'] : 'Idle';
+$p25Active = is_array($p25Observation) && $p25Observation['phase']==='active' && $managedDvSwitchMode === 'P25' && $managedDvSwitchTarget === $p25Observation['target'];
+if (!$p25Active) $p25State = 'Idle';
+$nxdnActive = is_array($nxdnObservation) && $nxdnObservation['phase']==='active' && $managedDvSwitchMode === 'NXDN' && $managedDvSwitchTarget === $nxdnObservation['target'];
+if (!$nxdnActive) $nxdnState = 'Idle';
 
 if ($privateNodeLinkLost) {
     $dvswitchLinkActive = false;
@@ -1628,6 +1612,18 @@ if (in_array('IPSC3', $recoveryPending, true)) {
     $ipsc3Active = false;
     $ipsc3State = 'Recovery pending';
 }
+if (is_array($p25Observation) && $p25Observation['phase']==='recovery') {
+    $recoveryPending[]='P25'; $p25Active=false; $p25State='Recovery pending';
+}
+if (is_array($nxdnObservation) && $nxdnObservation['phase']==='recovery') {
+    $recoveryPending[]='NXDN'; $nxdnActive=false; $nxdnState='Recovery pending';
+}
+if (is_array($ysfObservation) && $ysfObservation['phase']==='recovery') {
+    $recoveryPending[]='YSF'; $ysfActive=false; $ysfState='Recovery pending';
+}
+if (is_array($dstarObservation) && $dstarObservation['phase']==='recovery') {
+    $recoveryPending[]='DSTAR'; $dstarActive=false; $dstarState='Recovery pending';
+}
 if ($recoveryPending !== []) {
     $lastStatus = 'ERROR: NATIVE RECOVERY PENDING (' . implode(', ', $recoveryPending) . ')';
     // Do not invite an automatic browser cleanup retry of a retained marker.
@@ -1639,10 +1635,10 @@ $nodeTxOrDvSwitchKeyed = $nodeTxActive || $dvswitchNodeKeyed;
 $bmKeyed = $bmActive && $nodeTxOrDvSwitchKeyed;
 $tgifKeyed = $tgifActive && $nodeTxOrDvSwitchKeyed;
 $ipsc3Keyed = $ipsc3Active && $nodeTxOrDvSwitchKeyed;
-$ysfKeyed = $ysfActive && $nodeTxOrDvSwitchKeyed;
-$dstarKeyed = $dstarActive && $nodeTxOrDvSwitchKeyed;
-$p25Keyed = $p25Active && $nodeTxOrDvSwitchKeyed;
-$nxdnKeyed = $nxdnActive && $nodeTxOrDvSwitchKeyed;
+$ysfKeyed = $ysfActive && ($ysfObservation['rx'] || $ysfObservation['tx']);
+$dstarKeyed = $dstarActive && ($dstarObservation['rx'] || $dstarObservation['tx']);
+$p25Keyed = $p25Active && ($p25Observation['rx'] || $p25Observation['tx']);
+$nxdnKeyed = $nxdnActive && ($nxdnObservation['rx'] || $nxdnObservation['tx']);
 
 
 $activity = [];
@@ -1779,6 +1775,9 @@ $networkStatus = [
         'status' => $ysfState,
         'active' => $ysfActive,
         'keyed' => $ysfKeyed,
+        'target' => $ysfActive ? $ysfObservation['target'] : '',
+        'rx' => $ysfActive && $ysfObservation['rx'],
+        'tx' => $ysfActive && $ysfObservation['tx'],
     ],
     'dstar' => [
         'state' => $dstarState,
@@ -1786,6 +1785,9 @@ $networkStatus = [
         'status' => $dstarState,
         'active' => $dstarActive,
         'keyed' => $dstarKeyed,
+        'target' => $dstarActive ? $dstarObservation['target'] : '',
+        'rx' => $dstarActive && $dstarObservation['rx'],
+        'tx' => $dstarActive && $dstarObservation['tx'],
     ],
     'p25' => [
         'state' => $p25State,
@@ -1793,6 +1795,9 @@ $networkStatus = [
         'status' => $p25State,
         'active' => $p25Active,
         'keyed' => $p25Keyed,
+        'target' => $p25Active ? $p25Observation['target'] : '',
+        'rx' => $p25Active && $p25Observation['rx'],
+        'tx' => $p25Active && $p25Observation['tx'],
     ],
     'nxdn' => [
         'state' => $nxdnState,
@@ -1800,6 +1805,9 @@ $networkStatus = [
         'status' => $nxdnState,
         'active' => $nxdnActive,
         'keyed' => $nxdnKeyed,
+        'target' => $nxdnActive ? $nxdnObservation['target'] : '',
+        'rx' => $nxdnActive && $nxdnObservation['rx'],
+        'tx' => $nxdnActive && $nxdnObservation['tx'],
     ],
     'allstar' => [
         'state' => $allstarState,
@@ -1826,13 +1834,26 @@ foreach ([
 
 // Do not authorize cleanup from observations spanning a transition.
 $stableGeneration = LifecycleAuthority::observe();
-if ($stableGeneration === null || $stableGeneration !== $observationGeneration) {
+// An unavailable observation is not a verified disconnect. Keep the
+// generation-based cleanup gate unchanged; give the browser explicit provenance.
+$statusObservation = match (true) {
+    $migrationBlocked => 'legacy_route_invalid',
+    $reflectorTransition || $stableGeneration === null || $stableGeneration !== $observationGeneration => 'transition',
+    $reflectorConflict => 'conflicting_owners',
+    ($p25ObservationMissing || $nxdnObservationMissing || $ysfObservationMissing || $dstarObservationMissing) && $recoveryPending !== [] => 'recovery_observation_partial',
+    $p25ObservationMissing || $nxdnObservationMissing || $ysfObservationMissing || $dstarObservationMissing => 'native_observation_unavailable',
+    default => 'verified',
+};
+if ($migrationBlocked || $reflectorTransition || $reflectorConflict || $p25ObservationMissing || $nxdnObservationMissing || $ysfObservationMissing || $dstarObservationMissing || $stableGeneration === null || $stableGeneration !== $observationGeneration) {
     $stableGeneration = null;
     $privateNodeLinkLost = false;
 }
 
+if ($migrationBlocked) $lastStatus = 'ERROR: PRE-UPGRADE ROUTE NOT RETIRED; TRANSITION BLOCKED';
+
 $payload = [
     'lifecycle_generation' => $stableGeneration,
+    'status_observation' => $statusObservation,
     'recovery_pending' => $recoveryPending,
     'legacy_recovery_pending' => $legacyRecoveryPending,
     'ok' => true,
@@ -1892,7 +1913,7 @@ $payload = [
         'target' => $bmReceive['target'],
         'message' => $bmReceive['message'],
         'stfu_running' => $bmReceive['stfu_running'],
-        'mmdvm_bridge' => $bmReceive['mmdvm_bridge'],
+
         'pid' => $bmReceive['pid'],
         'version' => $bmReceive['version'],
     ],
@@ -1900,13 +1921,13 @@ $payload = [
 
     'ipsc3d' => [
         'recovery_pending' => $ipsc3Helper['recovery_pending'] ?? null,
-        'available' => is_file(dirname(__DIR__) . '/ipsc3/alltune2-ipsc3d-helper.sh') && (is_file(dirname(__DIR__) . '/ipsc3/bin/ipsc3d-arm64') || is_file(dirname(__DIR__) . '/ipsc3/bin/ipsc3d-amd64')) && is_file(dirname(__DIR__) . '/ipsc3/config/ipsc3d.ini'),
+        'available' => is_file(DeploymentContext::hardwareRoot() . '/ipsc3/alltune2-ipsc3d-helper.sh') && (is_file(DeploymentContext::hardwareRoot() . '/ipsc3/bin/ipsc3d-arm64') || is_file(DeploymentContext::hardwareRoot() . '/ipsc3/bin/ipsc3d-amd64')) && is_file(DeploymentContext::hardwareRoot() . '/ipsc3/config/ipsc3d.ini'),
         'ok' => !empty($ipsc3Helper['ok']),
         'active' => !empty($ipsc3Helper['active']),
         'target' => trim((string) ($ipsc3Helper['target'] ?? '')),
         'message' => trim((string) ($ipsc3Helper['message'] ?? '')),
         'ipsc3d_running' => !empty($ipsc3Helper['ipsc3d_running']),
-        'analog_bridge' => trim((string) ($ipsc3Helper['analog_bridge'] ?? '')),
+
         'private_node_linked' => !empty($ipsc3Helper['private_node_linked']),
         'pid' => trim((string) ($ipsc3Helper['pid'] ?? '')),
     ],
@@ -1919,8 +1940,8 @@ $payload = [
         'target' => $tgifd['target'],
         'message' => $tgifd['message'],
         'tgif_running' => $tgifd['tgif_running'],
-        'mmdvm_bridge' => $tgifd['mmdvm_bridge'],
-        'analog_bridge' => $tgifd['analog_bridge'],
+
+
         'pid' => $tgifd['pid'],
     ],
 

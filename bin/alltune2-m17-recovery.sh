@@ -154,79 +154,15 @@ m17_retune_clear(){
   fi
 }
 
-# Standard ASL3 native M17 uses the same idle legacy service contract as DMR.
-# Custom Analog_Bridge service layouts keep their pre-existing behavior.
-# Record the recovery duty BEFORE this operation, even if a stop fails.
-m17_release_legacy_services(){
-  local config="$1" service="$2" scope unit state
-  scope=$(m17_recovery_scope "$config") || return 1
-  if [[ "$scope" == m17 ]]; then
-    systemctl stop "$service" || return 1
-    return 0
-  fi
-  [[ "$service" == analog_bridge ]] || return 1
-  for unit in mmdvm_bridge "$service" md380-emu; do
-    state=$(systemctl is-active "$unit" 2>/dev/null) || :
-    case "$state" in
-      active|activating|deactivating|reloading|failed)
-        systemctl stop "$unit" || return 1;;
-      inactive) :;;
-      *) return 1;;
-    esac
-    state=$(systemctl is-active "$unit" 2>/dev/null) || :
-    [[ "$state" == inactive ]] || return 1
-  done
+# Shared native idle verification. Retain the recovery record until the
+# receive socket is released and the configured Asterisk peer verified.
+m17_native_audio_idle(){
+  local config="$1" app
+  app=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd) || return 1
+  /usr/bin/python3 "$app/bin/alltune2-dmr-process.py" verify-native-audio "$config" idle
 }
-
-# Shared bounded bridge recovery. Callers prove ownership of the original
-# recovery obligation, launcher lock and private-link absence separately.
-# Never start the bridge over an unknown/foreign USRP owner.
 m17_restore_audio_path(){
-  local service="$1" config="${2:-}" owner deadline scope=m17 state
-  if [[ -n "$config" ]]; then
-    scope=$(m17_recovery_scope "$config") || return 1
-  fi
-  owner=$(port_owner) || return 1
-  if [[ -n "$owner" ]]; then
-    single_socket_owner "$owner" '"Analog_Bridge"' || return 1
-    systemctl is-active --quiet "$service" || return 1
-  fi
-  if [[ "$scope" == dmr ]]; then
-    [[ "$service" == analog_bridge ]] || return 1
-    state=$(systemctl is-active mmdvm_bridge 2>/dev/null) || :
-    if [[ "$state" != inactive ]]; then
-      # Ordinary native M17 may have failed partway through legacy release.
-      # A transferred record, by contrast, must never have an active MMDVM.
-      [[ "$(cat -- "$M17_RECOVERY_FILE")" == "$(printf '%s\nscope=dmr' "$(m17_recovery_digest "$config")")" ]] || return 1
-      case "$state" in active|activating|deactivating|reloading|failed) :;; *) return 1;; esac
-      systemctl stop mmdvm_bridge || return 1
-      state=$(systemctl is-active mmdvm_bridge 2>/dev/null) || :
-      [[ "$state" == inactive ]] || return 1
-    fi
-    systemctl start md380-emu || return 1
-    systemctl is-active --quiet md380-emu || return 1
-  fi
-  if [[ -z "$owner" ]]; then
-    owner=$(port_owner) || return 1
-    [[ -z "$owner" ]] || return 1
-    systemctl start "$service" || return 1
-  fi
-  deadline=$((SECONDS+15))
-  while ((SECONDS < deadline)); do
-    owner=$(port_owner) || return 1
-    if single_socket_owner "$owner" '"Analog_Bridge"' && systemctl is-active --quiet "$service"; then return 0; fi
-    [[ -z "$owner" ]] || single_socket_owner "$owner" '"Analog_Bridge"' || return 1
-    sleep 0.25
-  done
-  return 1
-}
-
-m17_bridge_released(){
-  local service="$1" owner state
-  state=$(systemctl is-active "$service" 2>/dev/null) || :
-  [[ "$state" == inactive ]] || return 1
-  owner=$(port_owner) || return 1
-  [[ -z "$owner" ]]
+  m17_recovery_matches "$1" && m17_native_audio_idle "$1"
 }
 
 # A request without a matching recovery record is not authorization, but

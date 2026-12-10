@@ -1,0 +1,20 @@
+# Staged production-layout native reflector transports only.
+# The controller validates request and shared lock identity; retain stdin fd.
+Cmnd_Alias ALLTUNE2_NATIVE_REFLECTOR_TRANSPORT = /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d inventory, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d stop, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d preflight [0-9]*, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d connect [0-9]*, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py nxdnd inventory, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py nxdnd stop, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py nxdnd preflight [0-9]*, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py nxdnd connect [0-9]*, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py ysfd inventory, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py ysfd stop, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py ysfd preflight [A-Za-z0-9]*, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py ysfd connect [A-Za-z0-9]*, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py dstard inventory, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py dstard stop, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py dstard preflight [A-Za-z0-9]*, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py dstard connect [A-Za-z0-9]*
+Defaults!ALLTUNE2_NATIVE_REFLECTOR_TRANSPORT !use_pty
+www-data ALL=(root) NOPASSWD: ALLTUNE2_NATIVE_REFLECTOR_TRANSPORT

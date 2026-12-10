@@ -2,14 +2,15 @@
 # Root-only backend boundary. Invoke via the dedicated sudoers entry only.
 set -euo pipefail
 UNIT=alltune2-m17d.service
-WRAPPER=/var/www/html/alltune2/m17d/alltune2-m17d-runner.sh
+M17D_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+WRAPPER="$M17D_ROOT/alltune2-m17d-runner.sh"
 
 case "$(/usr/bin/uname -m)" in
   aarch64|arm64)
-    BINARY=/var/www/html/alltune2/m17d/bin/m17d-arm64
+    BINARY="$M17D_ROOT/bin/m17d-arm64"
     ;;
   x86_64|amd64)
-    BINARY=/var/www/html/alltune2/m17d/bin/m17amd64
+    BINARY="$M17D_ROOT/bin/m17amd64"
     ;;
   *)
     echo "Unsupported architecture for M17D: $(/usr/bin/uname -m)" >&2
@@ -18,10 +19,9 @@ case "$(/usr/bin/uname -m)" in
 esac
 
 READY_FILE=/run/alltune2-m17-ready
-STATE_FILE=/var/www/html/alltune2/run/alltune2-m17d.state
+STATE_FILE="$M17D_ROOT/../run/alltune2-m17d.state"
 HOSTS_URL=https://m17-project.github.io/hostfiles/M17Hosts.json
 # M17D-HELPER-CONFIG-DRIVEN-20261125
-M17D_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 M17D_CONFIG="$M17D_ROOT/config/m17d.ini"
 source "$M17D_ROOT/../bin/alltune2-private-link.sh" || exit 1
 source "$M17D_ROOT/../bin/alltune2-m17-recovery.sh" || exit 1
@@ -36,18 +36,17 @@ read_private_node(){ printf '%s\n' "$M17_PRIVATE"; }
 }
 mapfile -d '' -t fields < <(m17_read_config_fields "$M17D_CONFIG" \
   private_node.mynode private_node.private_node private_node.asterisk_bin \
-  private_node.analog_bridge_service 'native_audio.usrp_listen_port|usrp.listen_port' \
+  'native_audio.usrp_listen_port|usrp.listen_port' \
   runtime.ready_file runtime.retune_file runtime.retune_ack_file runtime.state_file)
-[[ ${#fields[@]} -eq 9 ]] || { echo 'M17D configuration snapshot failed' >&2; exit 1; }
+[[ ${#fields[@]} -eq 8 ]] || { echo 'M17D configuration snapshot failed' >&2; exit 1; }
 M17_NODE=${fields[0]}
 M17_PRIVATE=${fields[1]}
 ASTERISK_BIN=${fields[2]:-/usr/sbin/asterisk}
-ANALOG_BRIDGE_SERVICE=${fields[3]:-analog_bridge}
-USRP_LISTEN_PORT=${fields[4]}
-READY_FILE=${fields[5]:-/run/alltune2-m17-ready}
-RETUNE_FILE=${fields[6]:-/run/alltune2-m17-retune}
-RETUNE_ACK_FILE=${fields[7]:-/run/alltune2-m17-retune-ack}
-STATE_FILE=${fields[8]:-/var/www/html/alltune2/run/alltune2-m17d.state}
+USRP_LISTEN_PORT=${fields[3]}
+READY_FILE=${fields[4]:-/run/alltune2-m17-ready}
+RETUNE_FILE=${fields[5]:-/run/alltune2-m17-retune}
+RETUNE_ACK_FILE=${fields[6]:-/run/alltune2-m17-retune-ack}
+STATE_FILE=${fields[7]:-$M17D_ROOT/../run/alltune2-m17d.state}
 unset fields
 
 [[ "$M17_NODE" =~ ^[0-9]+$ ]] || {
@@ -62,11 +61,6 @@ unset fields
 
 [[ -x "$ASTERISK_BIN" ]] || {
   echo "M17D Asterisk binary missing or invalid: $ASTERISK_BIN" >&2
-  exit 1
-}
-
-[[ -n "$ANALOG_BRIDGE_SERVICE" ]] || {
-  echo "M17D analog_bridge_service missing in $M17D_CONFIG" >&2
   exit 1
 }
 
@@ -289,8 +283,8 @@ binary_running(){
   [[ -n "$pid" ]]
 }
 running(){ service_present || binary_running; }
-analog_recovered(){
-  ! running && /usr/bin/systemctl is-active --quiet "$ANALOG_BRIDGE_SERVICE" && port_owned_by '"Analog_Bridge"'
+native_audio_recovered(){
+  ! running && m17_native_audio_idle "$M17D_CONFIG"
 }
 
 linked(){
@@ -317,7 +311,7 @@ stop_service_verified(){
   ! running
 }
 # Only an exact configured recovery record, verified idle private link,
-# released/bridge-owned socket, and launcher lock permit recovery. This
+# released socket, and launcher lock permit recovery. This
 # also handles interruption between the two M17-only service invocations.
 stop_session(){
   stop_service_verified || return 1
@@ -329,7 +323,7 @@ stop_session(){
       m17_recovery_matches "$M17D_CONFIG" || exit 1
       # No other native backend may own a recovery obligation. Inspect the
       # three DMR processes and markers under the existing API authority.
-      m17_other_native_idle || exit 1
+      m17_other_native_idle && m17_native_audio_idle "$M17D_CONFIG" || exit 1
       if ! private_link_absent; then
         # A stopped M17 owner may have left its own private link behind.
         # Only a released audio socket authorizes targeted retirement.
@@ -339,16 +333,12 @@ stop_session(){
         m17_private_link_retire "$ASTERISK_BIN" "$M17_NODE" "$M17_PRIVATE" || exit 1
       fi
       private_link_absent && private_node_idle_verified "$ASTERISK_BIN" "$M17_PRIVATE" || exit 1
-      # A DMR-origin session also owes md380 recovery, even when the
-      # Analog_Bridge socket is already present.
-      if ! analog_recovered || [[ "$(m17_recovery_scope "$M17D_CONFIG")" == dmr ]]; then
-        m17_restore_audio_path "$ANALOG_BRIDGE_SERVICE" "$M17D_CONFIG" || exit 1
-      fi
-      analog_recovered || exit 1
+      m17_restore_audio_path "$M17D_CONFIG" || exit 1
+      native_audio_recovered || exit 1
       m17_link_ready_clear || exit 1
       m17_recovery_finish "$M17D_CONFIG" || exit 1
     else
-      private_link_absent && analog_recovered || exit 1
+      private_link_absent && native_audio_recovered || exit 1
     fi
     m17_link_ready_clear && m17_retune_clear || exit 1
   )
@@ -359,7 +349,7 @@ m17_other_native_idle(){
   [[ "$observation" == absent ]]
 }
 # Successful retune leaves the original root recovery record intact. The
-# old child is gone and the private link absent; no bridge stop/start cycle.
+# old child is gone and the private link absent; no unnecessary audio restart.
 # If the runner restored the ordinary path (e.g. forced shutdown), use
 # the established normal start only after verifying that recovery.
 retune_session(){
@@ -381,10 +371,10 @@ retune_session(){
     flock -n 8 || exit 1
     ! running && private_link_absent && ! m17_retune_exists && m17_other_native_idle || exit 1
     if m17_recovery_exists; then
-      m17_recovery_matches "$M17D_CONFIG" && m17_bridge_released "$ANALOG_BRIDGE_SERVICE" || exit 1
+      m17_recovery_matches "$M17D_CONFIG" && m17_native_audio_idle "$M17D_CONFIG" || exit 1
       echo resume
     else
-      analog_recovered || exit 1
+      native_audio_recovered || exit 1
       echo normal
     fi
   )
@@ -478,13 +468,7 @@ m17_handoff_to_dmr(){
   esac
   [[ -x "$helper" && -r "$CFG_FILE" && -x "$binary" ]] || m17_handoff_failure 'DMR destination installation unavailable.'
   dmr_same_native_endpoint "$M17D_CONFIG" "$CFG_FILE" && dmr_same_private_nodes "$M17D_CONFIG" "$CFG_FILE" || dmr_handoff_unavailable
-  [[ "$ANALOG_BRIDGE_SERVICE" == analog_bridge && "$ASTERISK_BIN" == /usr/sbin/asterisk ]] || dmr_handoff_unavailable
-  # We do not stop an active legacy MMDVM service here: normal fallback owns
-  # that path. Only the independent md380 emulator may still be active.
-  state=$(systemctl is-active mmdvm_bridge 2>/dev/null) || :
-  [[ "$state" == inactive ]] || dmr_handoff_unavailable
-  state=$(systemctl is-active md380-emu 2>/dev/null) || :
-  [[ "$state" == active || "$state" == inactive ]] || dmr_handoff_unavailable
+  [[ "$ASTERISK_BIN" == /usr/sbin/asterisk ]] || dmr_handoff_unavailable
   running && active && ready && linked && m17_other_native_idle || m17_handoff_failure 'M17 source not ready or another native owner exists.'
   m17_recovery_matches "$M17D_CONFIG" && ! m17_retune_exists || m17_handoff_failure 'M17 recovery state unverified.'
   private_link_established "$ASTERISK_BIN" "$M17_NODE" "$M17_PRIVATE" OUT &&
@@ -492,7 +476,7 @@ m17_handoff_to_dmr(){
   digest=$(m17_recovery_digest "$M17D_CONFIG") || m17_handoff_failure 'M17 configuration unreadable.'
   marker="${M17_RECOVERY_FILE%/*}/alltune2-$destination.state"
   [[ ! -e "$marker" && ! -L "$marker" ]] || m17_handoff_failure 'Destination recovery marker already exists.'
-  # Existing verified retune retirement leaves the bridge down only on a
+  # Existing verified retune retirement keeps the audio port released only on a
   # clean child exit. Forced/error exits restore the ordinary audio path.
   path=$(retune_session) || m17_handoff_failure 'M17 retirement or recovery unverified.'
   [[ "$path" == resume || "$path" == normal ]] || m17_handoff_failure 'Unexpected M17 retirement state.'
@@ -508,13 +492,10 @@ m17_handoff_to_dmr(){
   exec 8>/run/lock/alltune2-m17d.lock
   flock -n 8 || m17_handoff_failure 'M17 launcher lock unavailable.'
   ! running && private_link_absent && m17_other_native_idle && ! m17_retune_exists &&
-    m17_recovery_matches "$M17D_CONFIG" && m17_bridge_released "$ANALOG_BRIDGE_SERVICE" &&
+    m17_recovery_matches "$M17D_CONFIG" && m17_native_audio_idle "$M17D_CONFIG" &&
     [[ "$(m17_recovery_digest "$M17D_CONFIG")" == "$digest" ]] || m17_handoff_failure 'M17 release unverified; recovery pending.'
-  # Commit the full DMR restoration duty BEFORE stopping the emulator. If
-  # interrupted before rename, M17 stop/recover understands this record.
+  # Commit the native recovery duty before transfer.
   native_marker_replace "$M17_RECOVERY_FILE" active=false "target=$target" pid= handoff_from=m17d "m17_digest=$digest" scope=dmr || m17_handoff_failure 'Recovery transfer preparation failed.'
-  state=$(systemctl is-active md380-emu 2>/dev/null) || :
-  case "$state" in active) systemctl stop md380-emu || m17_handoff_failure 'Emulator release failed.';; inactive) :;; *) m17_handoff_failure 'Emulator state unverified.';; esac
   dmr_native_handoff_idle absent && private_link_absent || m17_handoff_failure 'Native audio release unverified.'
   native_marker_transfer "$M17_RECOVERY_FILE" "$marker" || m17_handoff_failure 'Atomic recovery transfer failed.'
   exec 8>&-
@@ -559,7 +540,7 @@ PY_PREFLIGHT
      # Status must never mutate lifecycle state.
      if m17_recovery_pending; then
        json true status "M17D recovery pending; explicit disconnect verification required." false "" false false false
-     elif analog_recovered; then
+     elif native_audio_recovered; then
        json true status 'M17D inactive; audio path recovered.' false "" false false true
      else
        json true status 'M17D inactive; audio path recovery not verified.' false "" false false false
@@ -578,7 +559,7 @@ PY_PREFLIGHT
    M17_START_PATH=normal
    if [[ "$1" == resume-handoff ]]; then
      if running || ! m17_other_native_idle || ! m17_incoming_handoff_matches "$M17D_CONFIG" "$target" "${3:-}" ||
-        ! private_link_absent || ! m17_bridge_released "$ANALOG_BRIDGE_SERVICE" || m17_retune_exists; then
+        ! private_link_absent || ! m17_native_audio_idle "$M17D_CONFIG" || m17_retune_exists; then
        json false "$1" 'M17 transferred recovery record or released audio unverified.' false ""
        exit 0
      fi
@@ -614,7 +595,7 @@ PY_PREFLIGHT
    # The guarded wrapper independently rejects active links, running backends and incorrect port ownership.
    # Reject a stale certificate before starting the new service.
    if [[ "$M17_START_PATH" == resume ]]; then
-     if ! m17_recovery_matches "$M17D_CONFIG" || ! m17_bridge_released "$ANALOG_BRIDGE_SERVICE" || m17_retune_exists; then
+     if ! m17_recovery_matches "$M17D_CONFIG" || ! m17_native_audio_idle "$M17D_CONFIG" || m17_retune_exists; then
        json false "$1" 'M17 retune audio release unverified; new session not started.' false ""
        exit 0
      fi
@@ -658,7 +639,7 @@ PY_PREFLIGHT
      /usr/bin/rm -f "$READY_FILE"
      old_target="$(current_target)"
      write_state false "$old_target" "" "" ""
-     json true stop "M17 disconnected; Analog_Bridge owns UDP $USRP_LISTEN_PORT." false "" false false true
+     json true stop "M17 disconnected; native idle audio path verified." false "" false false true
    else
      running_state=false
      if running; then running_state=true; fi

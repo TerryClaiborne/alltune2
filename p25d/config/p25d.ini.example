@@ -1,0 +1,48 @@
+; AllTune2 configuration example. Do not use example identities or credentials.
+; Existing private configuration values must be preserved during updates.
+
+[identity]
+; AllTune2: Licensed station callsign.
+callsign = YOUR_CALLSIGN
+; AllTune2: Registered source ID; do not invent an ID.
+source_id = YOUR_DMR_ID
+
+[p25]
+; AllTune2: Reflector mode or local_parrot for the local TG10 echo test.
+mode = reflector
+; AllTune2: Network server hostname or IPv4 address.
+host = YOUR_REFLECTOR_HOST
+; AllTune2: Network server UDP port (1-65535).
+port = 41000
+; AllTune2: Talkgroup selected by the dashboard.
+talkgroup = YOUR_TALKGROUP
+
+[native_audio]
+; AllTune2: Local Asterisk USRP address (loopback).
+usrp_host = 127.0.0.1
+; AllTune2: Local USRP receive port; match the Asterisk send port.
+usrp_listen_port = 34001
+; AllTune2: Asterisk USRP receive port; match the Asterisk channel.
+usrp_send_port = 32001
+; AllTune2: true blocks TX; false allows TX.
+receive_only = true
+; AllTune2: RX gain multiplier (1.0 = unity; range 0.01-20).
+rx_gain = 6.0
+; AllTune2: TX gain multiplier (1.0 = unity; range 0.01-20).
+tx_gain = 0.5
+; AllTune2: Enable automatic RX gain (true/false).
+agc_enabled = true
+; AllTune2: AGC target RMS (PCM units).
+agc_target_rms = 4500
+; AllTune2: Minimum AGC multiplier.
+agc_min_gain = 0.25
+; AllTune2: Maximum AGC multiplier.
+agc_max_gain = 8.0
+; AllTune2: AGC attack time (ms).
+agc_attack_ms = 60
+; AllTune2: AGC release time (ms).
+agc_release_ms = 500
+; AllTune2: AGC noise gate RMS (PCM units).
+agc_noise_gate_rms = 250
+; AllTune2: AGC peak limit (1-32767 PCM units).
+agc_peak_limit = 22000
