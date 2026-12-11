@@ -2,8 +2,8 @@
 """Normal native setup on ASL3. Stage first; protect the complete old tree.
 No RF operations, no bridge INI edits, no runtime API changes.
 """
-import argparse, base64, contextlib, fcntl, grp, hashlib, importlib.util, json
-import io, os, pwd, re, secrets, shutil, stat, struct, subprocess, sys, tempfile, time
+import argparse, base64, contextlib, ctypes, fcntl, grp, hashlib, importlib.util, json
+import io, ipaddress, os, pwd, re, secrets, shutil, signal, stat, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 APP=Path('/var/www/html/alltune2')
@@ -11,6 +11,7 @@ BACKUPS=Path('/var/backups/alltune2')
 RPT=Path('/etc/asterisk/rpt.conf')
 AST='/usr/sbin/asterisk'
 FENCE=Path('/etc/apache2/conf-enabled/zzzz-alltune2-install-fence.conf')
+MAINTENANCE_LOCK=Path('/run/lock/alltune2-maintenance.lock')
 APACHE='apache2.service'
 KINDS=('p25d','nxdnd','ysfd','dstard')
 UNITS=tuple('alltune2-reflector@'+k+'.service' for k in KINDS)
@@ -116,7 +117,14 @@ def check_plan(ep):
         p=Path(name);need(p.resolve()==p and p.is_file() and sha(p.read_bytes())==digest,'ASL configuration changed during setup')
 
 def links_idle(root,nodes):
-    for node in nodes:cmd('/bin/bash','-c','source "$1"; private_node_idle_verified "$2" "$3"','setup',root/'bin/alltune2-private-link.sh',AST,node)
+    # A failed observation may mean an active link or an unavailable/invalid
+    # Asterisk reply. Do not infer inactivity or expose shell implementation
+    # details to the operator. Keep the same fail-closed radio safety gate.
+    for node in nodes:
+        try:
+            cmd('/bin/bash','-c','source "$1"; private_node_idle_verified "$2" "$3"','setup',root/'bin/alltune2-private-link.sh',AST,node)
+        except (RuntimeError, subprocess.TimeoutExpired):
+            raise RuntimeError('AllTune2 cannot confirm that the radio connections are idle. Disconnect any active radio connections and try again.') from None
 
 def no_detached_worker(root):
     deadline=time.monotonic()+15
@@ -199,6 +207,39 @@ def radio_preflight(root,ep,m,legacy=None,*,creating=False,allow_legacy_records=
         m.radio_udp_ownership('\n'.join(remaining),listen,peer,AST)
     else:m.radio_udp_ownership(out,listen,peer,AST)
     return records
+
+def select_legacy_handoff(root,ep,m,options,states,report):
+    """Native setups do not depend on DVSwitch's installed/service state.
+    A legacy migration is a distinct operation, authorized only for an
+    occupied, verified old audio endpoint. All radio checks are repeated.
+    """
+    creating=ep['action']=='propose-new'
+    try:
+        stale=radio_preflight(root,ep,m,creating=creating,allow_legacy_records=True) or {}
+    except RuntimeError as error:
+        if creating or str(error)!='Native audio port is occupied':raise
+    else:
+        if options.retire_legacy:report('No legacy audio handoff needed; existing bridge services left unchanged.')
+        return False,None,stale
+    # Do not inspect, stop or disable unrelated legacy services on the normal
+    # native path. An occupied port never grants permission to take it over.
+    authorized=options.retire_legacy
+    if not authorized and (root/'config.ini').is_file() and all((root/m.BACKENDS[k]).is_file() for k in OLD):
+        previous=m.flat_values((root/'config.ini').read_text())
+        authorized=(previous.get('MYNODE')==ep['main'] and previous.get('DVSWITCH_NODE')==ep['private']
+                    and not any((root/m.BACKENDS[k]).exists() for k in KINDS))
+        if authorized:report('Existing legacy AllTune2 endpoint selected for verified migration.')
+    need(authorized and len(ep['local_nodes'])==2,
+         'AllTune2 audio port is in use. Disconnect active radio connections and check the existing audio setup before retrying.')
+    observed={u:observe(u) for u in LEGACY}
+    need(all(v['active'] in ('active','inactive') and v['enabled'] in ('enabled','disabled','absent') for v in observed.values()),
+         'Legacy audio service state requires review; no services changed.')
+    legacy=observed['analog_bridge.service']
+    need(legacy['active']=='active','AllTune2 audio port is occupied by an unverified process; no services changed.')
+    stale=radio_preflight(root,ep,m,legacy,allow_legacy_records=True) or {}
+    states.update(observed)
+    return True,legacy,stale
+
 
 def validate_configs(root,staged,ep,m):
     inputs,main=m.staged_config_inputs(root,staged)
@@ -404,13 +445,144 @@ def system_changes(root,m,host_schedule,retire,*,system_root=Path('/')):
 
 @contextlib.contextmanager
 def maintenance():
-    p=Path('/run/lock/alltune2-maintenance.lock');fd=os.open(p,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    p=MAINTENANCE_LOCK;inherited=os.environ.pop('ALLTUNE2_SETUP_LOCK_FD',None)
+    need(inherited is None or inherited=='7','Invalid inherited maintenance lock')
+    fd=7 if inherited else os.open(p,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_NONBLOCK,0o600)
     try:
         st=os.fstat(fd);need(st.st_uid==0 and stat.S_ISREG(st.st_mode) and st.st_nlink==1 and not st.st_mode&0o022 and os.path.samestat(st,p.lstat()),'Invalid maintenance lock')
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB);yield
+        os.set_inheritable(fd,False)
+        try:fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:raise RuntimeError('Another AllTune2 installation or maintenance task is running. Try again when it finishes.') from None
+        need(os.path.samestat(st,p.lstat()),'Maintenance lock changed')
+        yield
     finally:os.close(fd)
 
 def journal(m,b,j):m.atomic_bytes(b/'journal.json',(json.dumps(j,indent=2,sort_keys=True)+'\n').encode(),0o600,0,0)
+
+# Version 2 journals distinguish new transactions from historical recovery
+# evidence. A terminated process must never be mistaken for a completed setup.
+TERMINAL_PHASES=('installed','uninstalled','restored')
+PENDING_PHASES=('prepared','changing-services','swapping','activated','recovering','restoring-uninstall')
+
+
+def require_no_pending(m):
+    if exists(BACKUPS):
+        m.protected_dir(BACKUPS)
+        for b in sorted(BACKUPS.iterdir()):
+            if not b.name.startswith(('NATIVE-SETUP-V2-','NATIVE-UNINSTALL-V2-')):continue
+            m.protected_dir(b)
+            path=b/'journal.json'
+            if not exists(path):continue  # no journal: no transaction begun
+            m.protected_file(path)
+            try:j=json.loads(path.read_text())
+            except (ValueError,OSError):raise RuntimeError('Unreadable installer recovery record: '+str(path)) from None
+            need(isinstance(j,dict),'Invalid installer recovery record: '+str(path))
+            if j.get('format')!=2:continue  # preserve older recovery history
+            phase=j.get('phase')
+            need(phase in (*TERMINAL_PHASES,*PENDING_PHASES),'Unknown installer recovery state: '+str(path))
+            if phase not in TERMINAL_PHASES:
+                raise RuntimeError('An earlier installation did not finish. Protected recovery: sudo /usr/bin/python3 -I -B '+str(b/'native_setup.py')+' --rollback')
+    need(not exists(FENCE),'An earlier maintenance fence remains; recover the previous installation before retrying.')
+
+
+def tree_identity(root):
+    if not exists(root):return None
+    st=root.lstat();need(stat.S_ISDIR(st.st_mode) and st.st_uid==0 and root.resolve()==root,'Unsafe application tree')
+    head=None
+    if exists(root/'.git'):
+        need((root/'.git').is_dir() and not (root/'.git').is_symlink(),'Unsupported Git worktree layout')
+        head=cmd('/usr/bin/git','-C',root,'rev-parse','--verify','HEAD').strip()
+        need(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}',head) is not None,'Invalid application Git revision')
+    return [st.st_dev,st.st_ino,head]
+
+
+def committed_on_disk(b,phase):
+    try:return json.loads((b/'journal.json').read_text()).get('phase')==phase
+    except (OSError,ValueError,AttributeError):return False
+
+
+def exchange_trees(left,right):
+    # Linux renameat2 exchanges two directory names in one filesystem
+    # operation. There is never a moment when the installed path is missing.
+    fn=ctypes.CDLL(None,use_errno=True).renameat2
+    fn.argtypes=(ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint)
+    fn.restype=ctypes.c_int
+    if fn(-100,os.fsencode(left),-100,os.fsencode(right),2)!=0:
+        error=ctypes.get_errno();raise OSError(error,os.strerror(error))
+
+
+def check_exchange_support(m):
+    # Probe the actual filesystem before touching any services.
+    with tempfile.TemporaryDirectory(prefix='exchange-probe-',dir=BACKUPS) as path:
+        a=Path(path)/'a';b=Path(path)/'b';a.mkdir();b.mkdir();identity=a.stat().st_ino
+        try:exchange_trees(a,b)
+        except (AttributeError,OSError):raise RuntimeError('This filesystem does not support a protected atomic installation. No services changed.') from None
+        need(b.stat().st_ino==identity,'Atomic installation filesystem check failed')
+
+
+def verify_recovery_tree(b,j):
+    if j.get('format')!=2:return 'historical'  # original saved scripts handle old journals
+    original=tree_identity(b/'original');live=tree_identity(APP)
+    before=j['original_tree_identity'];after=j.get('staged_tree_identity')
+    if j.get('operation')=='uninstall':
+        if original is not None:
+            need(original==before,'Protected original application changed; recovery withheld')
+            need(live is None,'A new application exists; refusing to overwrite it during uninstall recovery')
+            return 'uninstalled'
+        need(live==before,'Original application identity changed or is missing; recovery withheld')
+        return 'original-live'
+    if original is not None:
+        if original==before and live==after and after is not None:return 'swapped'
+        if original==after and live==before and after is not None:return 'staged'
+        need(False,'Application has changed since this setup; recovery withheld')
+    need(live==before,'Original application identity changed or is missing; recovery withheld')
+    return 'original-live'
+
+
+def check_disk_budget(root,backup):
+    # Conservative initial estimate for the protected copy/archive. Count
+    # allocated bytes rather than following links or expanding sparse files.
+    # This is an early warning, not a reservation against other writers.
+    size=0;entries=0
+    for directory,dirs,files in os.walk(root,followlinks=False):
+        for name in (*dirs,*files):
+            st=(Path(directory)/name).lstat();size+=st.st_blocks*512;entries+=1
+    required=size+entries*4096+16*1024*1024
+    free=shutil.disk_usage(backup).free
+    v=os.statvfs(backup)
+    need(free>=required and (v.f_files==0 or v.f_favail>=entries+128),
+         'Not enough free disk space for a protected installation. Free some space and run setup again.')
+
+
+def package_preflight(m,options):
+    # Check existing radio/port ownership before apt can reload a service.
+    # Repeat the full checks in setup after package processing.
+    require_no_pending(m)
+    m.protected_dir(APP);m.protected_dir(APP.parent)
+    need(observe('asterisk.service')['active']=='active','Asterisk is not active')
+    BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True);m.protected_dir(BACKUPS)
+    check_disk_budget(APP,BACKUPS)
+    with tempfile.TemporaryDirectory(prefix='package-preflight-',dir=BACKUPS) as path:
+        ep=plan_endpoint(APP,Path(path),options,m)
+        select_legacy_handoff(APP,ep,m,options,{},lambda message:None)
+
+
+def interrupted(signum,frame):
+    # Python's default SIGTERM exits without executing transaction recovery.
+    raise InterruptedError('Installation interrupted; protected recovery required')
+
+
+def dashboard_url():
+    try:addresses=cmd('/bin/hostname','-I').split()
+    except (OSError,RuntimeError,subprocess.TimeoutExpired):addresses=[]
+    valid=[]
+    for address in addresses:
+        try:ip=ipaddress.ip_address(address)
+        except ValueError:continue
+        if not (ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast):valid.append(ip)
+    ip=next((x for x in valid if x.version==4),valid[0] if valid else None)
+    host='localhost' if ip is None else (str(ip) if ip.version==4 else '['+str(ip)+']')
+    return 'http://'+host+'/alltune2/public/'
 
 def fence_data(m):
     # Setup already requires a fully stopped shared Apache service before
@@ -424,11 +596,11 @@ def fence_data(m):
 </LocationMatch>
 '''
 
-def fence(m):
+def fence(m, *, validate=True):
     data=fence_data(m)
     if exists(FENCE):need(snapshot(FENCE)==record_file(data),'Unknown installation fence')
     else:m.atomic_bytes(FENCE,data,0o644,0,0)
-    cmd('/usr/sbin/apache2ctl','configtest')
+    if validate:cmd('/usr/sbin/apache2ctl','configtest')
 
 def unfence(m):
     if exists(FENCE):need(snapshot(FENCE)==record_file(fence_data(m)),'Unknown installation fence');FENCE.unlink();m.fsync_directory(FENCE.parent)
@@ -485,6 +657,27 @@ def verify_web_access(m, root=APP):
         try:cmd(*prefix,'/usr/bin/sudo','-n','-l','--',*grant)
         except RuntimeError:raise RuntimeError('Required www-data sudoers authorization missing: '+' '.join(grant)) from None
 
+def verify_status_api(root):
+    """Execute the real read-only status endpoint as Apache's user.
+    Use an isolated PHP session and prevent a detached cache refresh during
+    verification. Native/controller readiness is checked separately.
+    """
+    uid=pwd.getpwnam('www-data').pw_uid;gid=grp.getgrnam('www-data').gr_gid
+    lock=root/'run/status-cache/refresh.lock'
+    fd=os.open(lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        st=os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_uid==uid and os.path.samestat(st,lock.lstat()),'Invalid status refresh lock')
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(prefix='alltune2-install-status-',dir='/run') as session:
+            os.chown(session,uid,gid);os.chmod(session,0o700)
+            output=cmd('/usr/sbin/runuser','-u','www-data','--','/usr/bin/php','-d','session.save_path='+session,'-d','display_errors=stderr',root/'api/status.php',timeout=120)
+        try:status=json.loads(output)
+        except ValueError:raise RuntimeError('Dashboard status API did not return valid JSON') from None
+        need(isinstance(status,dict) and status.get('ok') is True and isinstance(status.get('system'),dict) and isinstance(status.get('networks'),dict) and {'brandmeister','tgif','ipsc3','m17','p25','nxdn','ysf','dstar','allstar'}<=set(status['networks']),
+             'Dashboard status API response is incomplete')
+    finally:os.close(fd)
+
 def verify_ready(m,ep):
     verify_web_access(m,APP)
     m.radio_idle_observation((APP,),APP/'bin/alltune2-private-link.sh',RPT,*ep_tuple(ep))
@@ -495,9 +688,11 @@ def verify_ready(m,ep):
     d=json.loads(cmd('/usr/sbin/runuser','-u','www-data','--','/usr/bin/sudo','-n',APP/'bmtd/alltune2-bmtd-helper.sh','lifecycle-inventory'))
     fields={'BM':'bmtd_running','TGIF':'tgif_running','IPSC3':'ipsc3d_running','M17':'running'}
     need(set(d)==set(fields) and all(d[k].get('ok') is True and all(d[k].get(x) is False for x in ('active','recovery_pending',f)) for k,f in fields.items()),'Established native inventories unverified')
+    verify_status_api(APP)
 
 def rollback(m,b,j):
     if j['phase']=='restored':return
+    tree_state=verify_recovery_tree(b,j)
     uninstalling=j.get('operation')=='uninstall'
     if uninstalling and exists(b/'original'):
         need(not exists(APP),'A new application exists; refusing to overwrite it during uninstall recovery')
@@ -515,18 +710,36 @@ def rollback(m,b,j):
         j['phase']='restored';journal(m,b,j);return
     for name,before in j['system_before'].items():
         p=Path(name);need(snapshot(p) in (before,j['system_after'][name]),'System integration changed since setup: '+p.name)
-    fence(m);m.SystemdServices().drain_ingress();no_detached_worker(APP)
-    # Only stop services after observing idle and absence of native processes.
-    root=APP if exists(APP) else b/'original'
-    nodes=list(j['endpoint']['local_nodes'])
-    if j.get('rpt_changed') and sha(RPT.read_bytes())==j['endpoint']['candidate_sha256']:nodes.append(j['endpoint']['private'])
-    m.radio_native_absent();links_idle(root,nodes)
-    if (root/'run').exists():
-        records={}
-        if not uninstalling and j.get('legacy_bmtd_records') and (not exists(b/'original') or root==b/'original'):
-            records=legacy_bmtd_records(root,m)
-            need(records==j['legacy_bmtd_records'],'Original legacy BMTD records changed; recovery withheld')
-        m.radio_markers_clear((root,),Path('/run'),legacy_local=legacy_marker_paths(root,records),upgrade_runtime=not uninstalling)
+    def recovery_radio_idle():
+        root=APP if exists(APP) else b/'original'
+        nodes=list(j['endpoint']['local_nodes'])
+        if j.get('rpt_changed') and sha(RPT.read_bytes())==j['endpoint']['candidate_sha256']:nodes.append(j['endpoint']['private'])
+        m.radio_native_absent();links_idle(root,nodes)
+        if (root/'run').exists():
+            records={}
+            if not uninstalling and j.get('legacy_bmtd_records') and (tree_state in ('staged','original-live') or (tree_state=='historical' and (not exists(b/'original') or root==b/'original'))):
+                records=legacy_bmtd_records(root,m)
+                need(records==j['legacy_bmtd_records'],'Original legacy BMTD records changed; recovery withheld')
+            m.radio_markers_clear((root,),Path('/run'),legacy_local=legacy_marker_paths(root,records),upgrade_runtime=not uninstalling)
+    # Refuse a manual recovery with active radio before changing Apache.
+    recovery_radio_idle()
+    if j.get('format')==2:
+        j['phase']='recovering';journal(m,b,j)
+    # If activation published a broken Apache configuration, validating it
+    # again before restoring the known original can deadlock recovery. Only
+    # bypass that validation when there is independently verified NO live
+    # Apache process. A running server still needs the full protected drain.
+    ingress=observe(APACHE)
+    if ingress['active'] in ('inactive','failed'):
+        need(ingress['pid']==0 and not m.apache_worker_pids(),
+             'Apache still has processes; recovery requires a verified drain')
+        need(observe(APACHE)==ingress and not m.apache_worker_pids(),
+             'Apache state changed during recovery')
+        fence(m,validate=False)
+    else:
+        fence(m);m.SystemdServices().drain_ingress()
+    no_detached_worker(APP)
+    recovery_radio_idle()
     for u in UNITS:
         s=observe(u)
         if s['load']=='loaded':
@@ -534,7 +747,16 @@ def rollback(m,b,j):
             if s['enabled']=='enabled':set_enabled(u,'disabled')
     for name,before in j['system_before'].items():
         p=Path(name);need(snapshot(p) in (before,j['system_after'][name]),'System integration changed since setup: '+p.name)
-    if exists(b/'original'):
+    tree_state=verify_recovery_tree(b,j)
+    if j.get('format')==2 and not uninstalling:
+        if tree_state=='swapped':
+            exchange_trees(APP,b/'original');m.fsync_directory(APP.parent);m.fsync_directory(b)
+            tree_state=verify_recovery_tree(b,j)
+        if tree_state=='staged':
+            # An interruption before the exchange (or after the reverse
+            # exchange) left the non-live tree here. Retain it privately.
+            os.rename(b/'original',b/('post-setup-'+secrets.token_hex(4)));m.fsync_directory(b)
+    elif exists(b/'original'):
         if uninstalling:
             need(not exists(APP),'A new application exists; refusing to overwrite it during uninstall recovery')
             st=(b/'original').stat()
@@ -549,7 +771,7 @@ def rollback(m,b,j):
         need(sha(RPT.read_bytes()) in (j['endpoint']['rpt_sha256'],j['endpoint']['candidate_sha256']),'Asterisk configuration changed since setup')
         original=base64.b64decode(j['rpt_before']['data']);s=j['rpt_before']
         m.atomic_bytes(RPT,original,s['mode'],s['uid'],s['gid']);sc('restart','asterisk.service')
-    for u in (UNITS if uninstalling else (*LEGACY,*UNITS)):
+    for u in (*[u for u in LEGACY if u in j['services']],*UNITS):
         prior=j['services'][u];cur=observe(u)
         if prior['load']=='loaded':
             if prior['enabled'] in ('enabled','disabled'):set_enabled(u,prior['enabled'])
@@ -563,19 +785,77 @@ def rollback(m,b,j):
     if j['services'][APACHE]['active']=='active':
         set_active(APACHE,'active')
         if uninstalling:m.SystemdServices().ready(APACHE,APP)
+    else:set_active(APACHE,'inactive')
     for u,prior in j['services'].items():need(stable(observe(u))==prior,'Service restoration not verified: '+u)
     j['phase']='restored';journal(m,b,j)
     print('Previous application and integration restored. Backup retained:',b,flush=True)
+
+# Rotate only successful normal setup backups explicitly created under this
+# policy. Older releases, incomplete transactions and uninstall backups are
+# never automatically removed. Keep three complete successful setup backups.
+SETUP_BACKUPS_TO_KEEP=3
+
+
+def rotate_setup_backups(m,current,report):
+    # Called under the maintenance lock, only after the durable commit and
+    # staging cleanup. Any uncertain record is retained, not repaired/deleted.
+    require_no_pending(m)
+    def eligible(b):
+        try:
+            m.protected_dir(b)
+            need(not b.stat().st_mode&0o077,'Recovery directory is not private')
+            m.protected_file(b/'journal.json')
+            j=json.loads((b/'journal.json').read_text())
+            if (j.get('format')!=2 or j.get('phase')!='installed' or
+                j.get('operation','setup')!='setup' or
+                j.get('retention_policy')!=1 or j.get('rpt_changed') is not False or
+                any(u in j.get('services',{}) for u in LEGACY) or
+                type(j.get('completed_ns')) is not int or j['completed_ns']<=0):return None
+            if set(p.name for p in b.iterdir())-{'original','journal.json','native_setup.py','migrator.py','setup.log','rpt.candidate'}:return None
+            for name in ('native_setup.py','migrator.py','setup.log'):m.protected_file(b/name)
+            if tree_identity(b/'original')!=j.get('original_tree_identity'):return None
+            if j.get('original_tree_identity')==j.get('staged_tree_identity'):return None
+            no_app_mounts(b)
+            return j
+        except (OSError,RuntimeError,ValueError,AttributeError,TypeError):return None
+    active=eligible(current)
+    if active is None or tree_identity(APP)!=active.get('staged_tree_identity'):return
+    verified=[]
+    for b in BACKUPS.iterdir():
+        if not re.fullmatch(r'NATIVE-SETUP-V2-[a-zA-Z0-9_]+',b.name):continue
+        j=eligible(b)
+        if j is not None:verified.append((j['completed_ns'],b,j))
+    # Ambiguous time ordering (including a clock going backwards) must not
+    # cause the current backup or a more recent recovery point to be removed.
+    verified.sort(key=lambda item:item[0],reverse=True)
+    if not verified or verified[0][1]!=current or len({x[0] for x in verified})!=len(verified):return
+    for _,b,j in verified[SETUP_BACKUPS_TO_KEEP:]:
+        # Recheck just before retirement; never follow a symlink or mount.
+        if eligible(b)!=j:continue
+        if j['staged_tree_identity']==tree_identity(APP):continue
+        need(shutil.rmtree.avoids_symlink_attacks,'Safe backup removal unavailable')
+        retired=BACKUPS/('.retired-setup-'+secrets.token_hex(12))
+        os.rename(b,retired);m.fsync_directory(BACKUPS)
+        try:
+            shutil.rmtree(retired);m.fsync_directory(BACKUPS)
+            report('Removed superseded successful setup backup: '+b.name)
+        except OSError:
+            report('Retired backup cleanup incomplete; retained at '+str(retired))
+
 
 def setup(m,host,options):
     m.protected_dir(APP);m.protected_dir(APP.parent)
     BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True);m.protected_dir(BACKUPS)
     need(APP.stat().st_dev==BACKUPS.stat().st_dev,'Application and protected backup must be on the same filesystem')
-    need(not exists(FENCE),'Previous installation fence remains; resolve recovery first')
+    require_no_pending(m)
     payload_check(APP,m)
     for rel in m.RELEASE_PAYLOAD:
         if rel not in ('data/favorites.example.txt','logs/.gitkeep'):m.protected_file(APP/rel)
     need(not exists(APP/'.git/index.lock'),'Git operation in progress')
+    no_app_mounts(APP)
+    check_disk_budget(APP,BACKUPS)
+    check_exchange_support(m)
+    original_identity=tree_identity(APP)
     # Validate the runtime linker on this host before changing services.
     arch=os.uname().machine
     names={'aarch64':('bmtd/bin/bmtd','tgif/bin/tgifd','ipsc3/bin/ipsc3d-arm64','m17d/bin/m17d-arm64',*(f'{k}/bin/{k}-arm64' for k in KINDS)), 'x86_64':('bmtd/bin/bmtdamd','tgif/bin/tgifdamd','ipsc3/bin/ipsc3d-amd64','m17d/bin/m17amd64',*(f'{k}/bin/{k}-amd64' for k in KINDS))}
@@ -586,9 +866,9 @@ def setup(m,host,options):
     cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest');m.validate_apache_modules(cmd('/usr/sbin/apache2ctl','-M'))
     need(observe('asterisk.service')['active']=='active','Asterisk is not active')
     need(observe('cron.service')['active']=='active','Cron is not active; enable/start cron before setup')
-    states={u:observe(u) for u in (APACHE,*UNITS,*LEGACY)}
+    states={u:observe(u) for u in (APACHE,*UNITS)}
     need(states[APACHE]['active'] in ('active','inactive') and all(s['active'] in ('active','inactive') for s in states.values()),'Failed service requires review before setup')
-    b=Path(tempfile.mkdtemp(prefix='NATIVE-SETUP-',dir=BACKUPS))
+    b=Path(tempfile.mkdtemp(prefix='NATIVE-SETUP-V2-',dir=BACKUPS))
     verbose=os.environ.get('INSTALLER_MODE','quiet')=='verbose'
     log=b/'setup.log'
     # Keep routine diagnostics private, including staging reports. The backup
@@ -599,7 +879,6 @@ def setup(m,host,options):
         with log.open('a',encoding='utf-8') as f:
             f.write(message.rstrip('\n')+'\n')
         if verbose:print(message,flush=True)
-    stage_reports=[]
     def stage_config(destination):
         output=io.StringIO()
         try:
@@ -608,30 +887,14 @@ def setup(m,host,options):
         finally:
             if output.getvalue():
                 report(output.getvalue())
-                raw=output.getvalue().lstrip()
-                if raw.startswith('{'):stage_reports.append(json.JSONDecoder().raw_decode(raw)[0])
     report('Protected setup directory: '+str(b))
     j=None;begun=False
     try:
         ep=plan_endpoint(APP,b,options,m);creating=ep['action']=='propose-new'
-        active_legacy=[u for u in LEGACY if states[u]['active']=='active'];retire=options.retire_legacy
-        if active_legacy or any(states[u]['enabled']=='enabled' for u in LEGACY):
-            # The normal git-pull upgrade of an existing four-backend AllTune2
-            # installation authorizes moving its configured private audio path.
-            # A fresh checkout alongside a separately managed DVSwitch system
-            # still needs explicit --retire-legacy. Socket ownership and idle
-            # checks below remain mandatory in either case.
-            if not retire and (APP/'config.ini').is_file() and all((APP/m.BACKENDS[k]).is_file() for k in OLD):
-                previous=m.flat_values((APP/'config.ini').read_text())
-                retire=(previous.get('MYNODE')==ep['main'] and previous.get('DVSWITCH_NODE')==ep['private'] and not creating)
-                if retire:report('Existing AllTune2 upgrade: verified private endpoint selected for legacy handoff.')
-            need(retire and not creating and len(ep['local_nodes'])==2 and states['analog_bridge.service']['active']=='active','Legacy bridge services still installed or active. Explicit --retire-legacy and verified exclusive endpoint ownership are required.')
-            legacy=states['analog_bridge.service']
-        else:legacy=None
         if creating:
             need(len(ep['local_nodes'])==1,'Creation requires exactly one existing local node')
             need(sha((b/'rpt.candidate').read_bytes())==ep['candidate_sha256'],'Invalid Asterisk proposal')
-        stale=radio_preflight(APP,ep,m,legacy,creating=creating,allow_legacy_records=True) or {}
+        retire,legacy,stale=select_legacy_handoff(APP,ep,m,options,states,report)
         if stale:report('Verified obsolete local BMTD records; retain in protected original and omit from upgraded tree.')
         cfg=b/'configs';stage_config(cfg)
         validate_configs(APP,cfg,ep,m)
@@ -644,15 +907,18 @@ def setup(m,host,options):
         after=system_changes(APP,m,schedule,retire);before={p:snapshot(p) for p in after}
         for name in ('native_setup.py','migrator.py'):
             p=HERE/'native_setup.py' if name=='native_setup.py' else APP/'bin/alltune2-backend-config-migrate.py';m.atomic_bytes(b/name,p.read_bytes(),0o600,0,0)
-        j=dict(format=1,phase='prepared',endpoint=ep,services={u:stable(s) for u,s in states.items()},system_before={str(p):v for p,v in before.items()},system_after={str(p):v for p,v in after.items()},rpt_changed=False,legacy_bmtd_records=stale)
+        j=dict(format=2,original_tree_identity=original_identity,phase='prepared',endpoint=ep,services={u:stable(s) for u,s in states.items()},system_before={str(p):v for p,v in before.items()},system_after={str(p):v for p,v in after.items()},rpt_changed=False,legacy_bmtd_records=stale)
         if creating:
             s=RPT.lstat();need(stat.S_ISREG(s.st_mode) and s.st_nlink==1 and RPT.resolve()==RPT and not s.st_mode&0o002 and not os.listxattr(RPT),'Unsafe Asterisk configuration metadata')
             j['rpt_before']=record_file(RPT.read_bytes(),stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid)
-        journal(m,b,j);begun=True;fence(m);m.SystemdServices().drain_ingress();no_detached_worker(APP)
+        journal(m,b,j);begun=True;fence(m);m.SystemdServices().drain_ingress(report=report);no_detached_worker(APP)
         check_plan(ep);need((radio_preflight(APP,ep,m,legacy,creating=creating,allow_legacy_records=True) or {})==stale,'Legacy BMTD records changed during setup')
         authority=m.upgrade_runtime_authority(APP) if exists(APP/'run/alltune2-native-lifecycle.lock') else contextlib.nullcontext()
         with authority:
             need((radio_preflight(APP,ep,m,legacy,creating=creating,allow_legacy_records=True) or {})==stale,'Legacy BMTD records changed during setup')
+            if retire:
+                for u in LEGACY:
+                    need(observe(u)==states[u],'Legacy service state changed during setup: '+u)
             j['phase']='changing-services';journal(m,b,j)
             for u in UNITS:
                 if states[u]['load']=='loaded':set_active(u,'inactive')
@@ -681,40 +947,54 @@ def setup(m,host,options):
                     except RuntimeError:
                         if time.monotonic()>=deadline:raise
                         time.sleep(1)
-            j['phase']='swapping';journal(m,b,j);os.rename(APP,b/'original');os.rename(stage,APP);m.fsync_directory(APP.parent);m.fsync_directory(b)
+            need(tree_identity(APP)==original_identity and not exists(APP/'.git/index.lock'),'Application Git revision changed during setup')
+            j['staged_tree_identity']=tree_identity(stage)
+            j['phase']='swapping';journal(m,b,j)
+            # Park the verified new tree at its protected exchange path.
+            # Before exchange this contains the new tree; afterwards the old.
+            os.rename(stage,b/'original');m.fsync_directory(b)
+            exchange_trees(APP,b/'original');m.fsync_directory(APP.parent);m.fsync_directory(b)
         for p,v in after.items():publish(m,p,v)
         sc('daemon-reload');cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest');cmd('/usr/sbin/logrotate','-d','/etc/logrotate.conf')
         for u in UNITS:set_enabled(u,'enabled');set_active(u,'active')
         verify_ready(m,ep)
         j['phase']='activated';journal(m,b,j);unfence(m);set_active(APACHE,'active');m.SystemdServices().ready(APACHE,APP)
-        j['phase']='installed';journal(m,b,j)
-        # The old tree and original system data are retained; remove private
-        # staging duplicates only after verified activation.
-        for p in (b/'configs',b/'final-configs'):
-            if p.exists():shutil.rmtree(p)
-        report('PASS: eight backend configurations, four controllers and Apache verified.')
-        for name,rec in result.items():
-            if rec['status'] in ('unavailable','retained','commit-unverified'):report('Host list: '+name+' '+rec['status']+' (last good data retained if present)')
-        unavailable=[name for name,rec in sorted(result.items()) if rec['status'] in ('unavailable','commit-unverified')]
-        report('Protected rollback: sudo /usr/bin/python3 -I -B '+str(b/'native_setup.py')+' --rollback')
-        print('AllTune2 installation completed successfully.',flush=True)
-        if stale:print('Obsolete local BMTD records retained in protected backup: '+str(b/'original'/'run'),flush=True)
-        print('Dashboard: http://'+(cmd('/bin/hostname','-I').split() or ['localhost'])[0]+'/alltune2/public/')
-        print('sudo /var/www/html/alltune2/setup_alltune2.sh --set-admin-password')
-        if unavailable:
-            print('WARNING: reflector host lists unavailable or unverified: '+', '.join(unavailable)+'. Affected destinations may not be usable until valid host lists are supplied. See docs/configuration.md and '+str(log),flush=True)
-        if stage_reports:
-            incomplete=[kind for kind,rec in stage_reports[-1].items() if rec.get('unfilled_fields')]
-            if incomplete:print('Configuration still needs operator input: '+', '.join(incomplete)+'. See docs/configuration.md and the protected setup log: '+str(log))
+        j['phase']='installed';j['retention_policy']=1;j['completed_ns']=time.time_ns();journal(m,b,j)
     except BaseException as error:
         try:report('SETUP STOPPED: '+(str(error) if type(error) is RuntimeError else type(error).__name__))
         except OSError:pass  # diagnostics must not prevent protected recovery
         print('Protected setup diagnostics: '+str(log),file=sys.stderr,flush=True)
-        if begun:
+        if begun and not committed_on_disk(b,'installed'):
             try:rollback(m,b,j)
             except BaseException as e:print('Recovery stopped; retain fence and protected directory:',b,'(',str(e) if type(e) is RuntimeError else type(e).__name__,')',file=sys.stderr)
-        else:print('Preflight stopped before application or service changes; protected directory:',b,file=sys.stderr)
+        elif not begun:print('Preflight stopped before application or service changes; protected directory:',b,file=sys.stderr)
         raise
+
+    # The transaction is now committed. Diagnostics, cleanup or a broken
+    # terminal must never undo an otherwise successful installation.
+    for p in (b/'configs',b/'final-configs'):
+        try:
+            if p.exists():shutil.rmtree(p)
+        except OSError:pass  # protected staging remains available
+    try:
+        rotate_setup_backups(m,b,report)
+    except (OSError,RuntimeError,ValueError,AttributeError,TypeError) as error:
+        try:report('Backup retention skipped: '+type(error).__name__)
+        except OSError:pass
+    try:
+        report('PASS: eight backend configurations, four controllers and Apache verified.')
+        for name,rec in result.items():
+            if rec['status'] in ('unavailable','retained','commit-unverified'):report('Host list: '+name+' '+rec['status']+' (last good data retained if present)')
+        report('Protected rollback: sudo /usr/bin/python3 -I -B '+str(b/'native_setup.py')+' --rollback')
+    except OSError:pass
+    print('AllTune2 installation completed successfully.',flush=True)
+    print('Dashboard: '+dashboard_url(),flush=True)
+    print('To set your administrator password:')
+    print('sudo /var/www/html/alltune2/setup_alltune2.sh --set-admin-password')
+    # Missing station settings (including FCS) are documented in the README
+    # and private setup diagnostics, not repeated in ordinary console output.
+    unavailable=[name for name,rec in sorted(result.items()) if rec['status'] in ('unavailable','commit-unverified')]
+    if unavailable:print('WARNING: Some reflector host lists are unavailable. See '+str(log),flush=True)
 
 def no_app_mounts(root):
     # Never move an application that contains a mounted filesystem, including
@@ -778,7 +1058,7 @@ def verify_uninstall_archive(backup,root,j):
 
 def uninstall(m,host):
     m.protected_dir(APP);m.protected_dir(APP.parent);m.protected_file(APP/'config.ini')
-    need(not exists(FENCE),'Previous installation fence remains; resolve recovery first')
+    require_no_pending(m)
     need(not exists(APP/'.git/index.lock'),'Git operation in progress')
     no_app_mounts(APP)
     payload_check(APP,m)
@@ -797,7 +1077,9 @@ def uninstall(m,host):
     if confirm!='UNINSTALL':print('Uninstall cancelled; no changes made.');return
     BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True);m.protected_dir(BACKUPS)
     need(APP.stat().st_dev==BACKUPS.stat().st_dev,'Application and backup must be on the same filesystem')
-    b=Path(tempfile.mkdtemp(prefix='NATIVE-UNINSTALL-',dir=BACKUPS))
+    check_disk_budget(APP,BACKUPS)
+    original_identity=tree_identity(APP)
+    b=Path(tempfile.mkdtemp(prefix='NATIVE-UNINSTALL-V2-',dir=BACKUPS))
     # Existing installations must have an established endpoint. Uninstall does
     # not create, remove or edit an Asterisk node, or query any online service.
     ep=plan_endpoint(APP,b,argparse.Namespace(create_private=None),m)
@@ -805,7 +1087,7 @@ def uninstall(m,host):
     radio_preflight(APP,ep,m)
     before=uninstall_records(APP,m,host,b)
     for name,p in (('native_setup.py',HERE/'native_setup.py'),('migrator.py',APP/'bin/alltune2-backend-config-migrate.py')):m.atomic_bytes(b/name,p.read_bytes(),0o600,0,0)
-    j=dict(format=1,operation='uninstall',phase='prepared',endpoint=ep,services={u:stable(s) for u,s in states.items()},system_before=before,system_after={p:None for p in before},rpt_changed=False)
+    j=dict(format=2,original_tree_identity=original_identity,operation='uninstall',phase='prepared',endpoint=ep,services={u:stable(s) for u,s in states.items()},system_before=before,system_after={p:None for p in before},rpt_changed=False)
     journal(m,b,j)
     print('Protected recovery directory: '+str(b),flush=True)
     print('Recovery: sudo /usr/bin/python3 -I -B '+str(b/'native_setup.py')+' --rollback',flush=True)
@@ -828,6 +1110,7 @@ def uninstall(m,host):
             # Retain the original entire tree by same-filesystem rename, rather
             # than recursively deleting user data. Restore from this exact tree.
             for name,rec in before.items():need(snapshot(Path(name))==rec,'System integration changed: '+Path(name).name)
+            need(tree_identity(APP)==original_identity and not exists(APP/'.git/index.lock'),'Application Git revision changed during uninstall')
             j['phase']='swapping';journal(m,b,j);os.rename(APP,b/'original');m.fsync_directory(APP.parent);m.fsync_directory(b)
             verify_uninstall_archive(b,b/'original',j)
         # Remove links and cron before their targets; never change shared sites.
@@ -840,17 +1123,20 @@ def uninstall(m,host):
         j['phase']='activated';journal(m,b,j);unfence(m)
         if states[APACHE]['active']=='active':set_active(APACHE,'active');m.SystemdServices().ready(APACHE,APP)
         j['phase']='uninstalled';journal(m,b,j)
-        print('AllTune2 uninstalled successfully. Private data and recovery files retained in '+str(b),flush=True)
-        print('ASL3, its private audio node, DVSwitch, shared packages and Cockpit were not removed or reconfigured.',flush=True)
     except BaseException:
-        try:rollback(m,b,j)
-        except BaseException as e:print('Recovery stopped; retain fence and protected directory:',b,'(',str(e) if type(e) is RuntimeError else type(e).__name__,')',file=sys.stderr)
+        if not committed_on_disk(b,'uninstalled'):
+            try:rollback(m,b,j)
+            except BaseException as e:print('Recovery stopped; retain fence and protected directory:',b,'(',str(e) if type(e) is RuntimeError else type(e).__name__,')',file=sys.stderr)
         raise
+    print('AllTune2 uninstalled successfully. Private data and recovery files retained in '+str(b),flush=True)
+    print('ASL3, its private audio node, DVSwitch, shared packages and Cockpit were not removed or reconfigured.',flush=True)
 
 
 def main():
     os.umask(0o077);need(os.geteuid()==0,'Run as root')
-    p=argparse.ArgumentParser(description='AllTune2 native installer');p.add_argument('--host-mirror');p.add_argument('--retire-legacy',action='store_true');p.add_argument('--create-private',nargs=3,metavar=('NODE','BACKEND_PORT','ASTERISK_PORT'));p.add_argument('--uninstall',action='store_true');p.add_argument('--rollback',action='store_true');p.add_argument('--check-payload',action='store_true');args=p.parse_args()
+    signal.signal(signal.SIGTERM,interrupted)
+    signal.signal(signal.SIGHUP,interrupted)
+    p=argparse.ArgumentParser(description='AllTune2 native installer');p.add_argument('--host-mirror');p.add_argument('--retire-legacy',action='store_true');p.add_argument('--create-private',nargs=3,metavar=('NODE','BACKEND_PORT','ASTERISK_PORT'));p.add_argument('--uninstall',action='store_true');p.add_argument('--rollback',action='store_true');p.add_argument('--check-payload',action='store_true');p.add_argument('--check-recovery',action='store_true',help=argparse.SUPPRESS);p.add_argument('--preflight-packages',action='store_true',help=argparse.SUPPRESS);args=p.parse_args()
     if args.uninstall:need(sys.argv[1:]==['--uninstall'],'Unexpected uninstall arguments')
     if args.rollback:
         need(HERE.parent==BACKUPS and HERE.name.startswith(('NATIVE-SETUP-','NATIVE-UNINSTALL-')),'Use the protected rollback script');m=load('migrator',HERE/'migrator.py');m.protected_dir(HERE);m.protected_file(HERE/'journal.json')
@@ -861,11 +1147,13 @@ def main():
         if args.check_payload:payload_check(root,m);print('PASS: eight native backends, 16 ELF executables and release inventory');return
         need(HERE==APP/'install','Run the normal installed setup script');sys.path.insert(0,str(APP/'bin'));host=load('host_lists',APP/'bin/alltune2-host-lists.py')
         with maintenance():
-            if args.uninstall:uninstall(m,host)
+            if args.check_recovery:require_no_pending(m)
+            elif args.preflight_packages:package_preflight(m,args)
+            elif args.uninstall:uninstall(m,host)
             else:setup(m,host,args)
 
 if __name__=='__main__':
     try:main()
     except (Exception,SystemExit) as e:
         if isinstance(e,SystemExit):raise
-        raise SystemExit('SETUP STOPPED: '+(str(e) if type(e) is RuntimeError else type(e).__name__)) from None
+        raise SystemExit('SETUP STOPPED: '+(str(e) if type(e) in (RuntimeError,InterruptedError) else type(e).__name__)) from None

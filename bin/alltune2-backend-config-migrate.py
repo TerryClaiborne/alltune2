@@ -1108,7 +1108,9 @@ class SystemdServices:
         r = self.command(verb, unit)
         need(r.returncode==0, 'Service command failed: '+verb+' '+unit)
 
-    def drain_ingress(self):
+    def drain_ingress(self, report=None):
+        if report is None:
+            report=lambda message: print(message,flush=True) if os.environ.get('INSTALLER_MODE','quiet')=='verbose' else None
         def ctl(*args):
             result=self.run(['/usr/sbin/apache2ctl',*args],text=True,capture_output=True,
                             timeout=30,check=False,env={**os.environ,'LC_ALL':'C'})
@@ -1129,9 +1131,9 @@ class SystemdServices:
                 need(r.returncode==0,'Apache maintenance reload failed')
             includes=ctl('-t','-D','DUMP_INCLUDES')
             need(any(line.strip().endswith('/'+FENCE_CONF) for line in includes.splitlines()),'Apache maintenance fence not included in configuration')
-            print('Applying Apache maintenance fence and draining existing requests.',flush=True)
+            report('Applying Apache maintenance fence and draining existing requests.')
             prepare_apache_drain(inventory,parent,reload)
-            print('Existing Apache requests drained; stopping Apache gracefully.',flush=True)
+            report('Existing Apache requests drained; stopping Apache gracefully.')
         return drain_apache(state, inventory, check_handler,
                             lambda:ctl('-k','graceful-stop'),timeout=30)
 

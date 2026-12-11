@@ -313,9 +313,10 @@ def refresh(cache, *, downloader=fetch, min_age=86400, now=None, mirror=None, fe
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for name,(remote,kind) in (FEEDS if feeds is None else feeds).items():
             dest = cache / name
-            old = None; valid_old = False; publish_attempted = False
+            old = None; valid_old = False; publish_attempted = False; safe_destination = False
             try:
                 old = read_existing(dest)
+                safe_destination = True
                 if old is not None:
                     try: previous_count,_ = parse(old,kind); valid_old = True
                     except Invalid: previous_count = 0
@@ -356,8 +357,34 @@ def refresh(cache, *, downloader=fetch, min_age=86400, now=None, mirror=None, fe
                     except (Invalid,OSError): status = 'commit-unverified'
                 elif publish_attempted and dest.is_file() and not dest.is_symlink():
                     status = 'commit-unverified'
+                recovered = None
+                # A damaged or missing current list is not a reason to discard
+                # the validated previous generation. Only recover a safely
+                # inspected destination, never a symlink or another unsafe file.
+                # Do not mask an uncertain earlier publication.
+                if status == 'unavailable' and safe_destination and not publish_attempted:
+                    try:
+                        previous = read_existing(cache / (name + '.previous'))
+                        if previous is not None:
+                            count, unsupported = parse(previous, kind)
+                            if read_existing(dest) != old:
+                                raise Invalid('current list changed during recovery')
+                            try:
+                                # The prior generation's upstream age is unknown.
+                                # Keep it usable but allow the next refresh to retry.
+                                atomic(dest, previous, mtime_ns=0)
+                            except OSError:
+                                status = 'commit-unverified'
+                            else:
+                                status = 'retained'
+                                recovered = {'recovered_previous': True, 'records': count,
+                                             'unsupported': unsupported}
+                    except (Invalid, OSError, ValueError):
+                        pass
                 results[name] = {'status':status,
                                  'reason':str(e) if type(e) is Invalid else type(e).__name__}
+                if recovered is not None:
+                    results[name].update(recovered)
         return results
     finally:
         os.close(lock)
@@ -404,7 +431,7 @@ def import_local_override(app, local, backend, name, remote, kind):
 
 def refresh_application(app=APP_ROOT, *, local=DVSWITCH_HOSTS, mirror=None,
                         legacy_cache=Path('/var/lib/alltune2/hosts'), downloader=fetch, force=False):
-    """Use an authorized mirror first, then valid local migration data.
+    """Use valid local data first, then an authorized mirror if needed.
     Legacy lists remain readable during migration; no shared upstream is
     impersonated. A failed refresh always preserves the last good list.
     """
@@ -419,15 +446,6 @@ def refresh_application(app=APP_ROOT, *, local=DVSWITCH_HOSTS, mirror=None,
                         if url == (mirror + n if mirror else BASE + remote))
             remote, kind = feeds[name]
             dest=app / backend / 'hostfiles' / name
-            mirror_error=None
-            if mirror:
-                try:
-                    data=downloader(mirror_url(mirror, name), allowed=allowed)
-                    parse(data,kind)
-                    sources[name]='operator-selected DroidStar HTTPS feed' if mirror == DROIDSTAR_BASE else 'authorized HTTPS mirror'
-                    return data
-                except (Invalid,OSError,TimeoutError,ValueError) as exc:
-                    mirror_error=exc
             candidate = local_feed(local, name, remote, kind)
             if candidate is not None:
                 current = read_existing(dest)
@@ -440,8 +458,16 @@ def refresh_application(app=APP_ROOT, *, local=DVSWITCH_HOSTS, mirror=None,
                     return candidate
                 if not mirror:
                     raise Invalid('local source older than existing list')
-            if mirror_error is not None:
-                raise Invalid('authorized mirror unavailable or invalid; no newer valid local source')
+            if mirror:
+                try:
+                    data=downloader(mirror_url(mirror, name), allowed=allowed)
+                    parse(data,kind)
+                    sources[name]='operator-selected DroidStar HTTPS feed' if mirror == DROIDSTAR_BASE else 'authorized HTTPS mirror'
+                    return data
+                except (Invalid,OSError,TimeoutError,ValueError):
+                    # A first migration may still have a valid local AllTune2
+                    # list; do not discard it just because HTTPS is unavailable.
+                    pass
             # Relocate a validated existing list on first migration even when
             # DVSwitch is absent. Do not recycle old copies over a valid new
             # generation or claim that imported historical data is fresh upstream.
@@ -464,7 +490,9 @@ def refresh_application(app=APP_ROOT, *, local=DVSWITCH_HOSTS, mirror=None,
         result = refresh(app / backend / 'hostfiles', feeds=feeds, mirror=mirror,
                          downloader=acquire, min_age=0 if force else 86400)
         for name, record in result.items():
-            if name in sources: record['source'] = sources[name]
+            if record.get('recovered_previous'):
+                record['source'] = 'previous validated AllTune2 list (upstream age unknown)'
+            elif name in sources: record['source'] = sources[name]
             remote, kind = feeds[name]
             try:
                 override = import_local_override(app, local, backend, name, remote, kind)

@@ -9,6 +9,19 @@ HERE=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
 fail(){ printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 root(){ [[ $EUID == 0 ]] || fail 'Run as root.'; }
 installed(){ root; [[ $HERE == "$APP" && ! -L "$APP" && -d "$APP" ]] || fail "Run the installed script in $APP."; }
+lock_maintenance(){
+  local lock=/run/lock/alltune2-maintenance.lock identity mode dev inode owner links
+  if [[ ! -e "$lock" && ! -L "$lock" ]]; then
+    (set -o noclobber; : > "$lock") 2>/dev/null || :
+  fi
+  [[ -f "$lock" && ! -L "$lock" ]] || fail 'Unsafe maintenance lock.'
+  identity=$(stat -c '%d:%i:%u:%h:%a' -- "$lock") || fail 'Cannot inspect maintenance lock.'
+  IFS=: read -r dev inode owner links mode <<< "$identity"
+  [[ $owner == 0 && $links == 1 && $mode =~ ^[0-7]+$ ]] && (( (8#$mode & 8#22) == 0 )) || fail 'Unsafe maintenance lock.'
+  exec 7<>"$lock"
+  [[ ! -L "$lock" && -f /proc/self/fd/7 && $(stat -Lc '%d:%i:%u:%h:%a' /proc/self/fd/7) == "$identity" && $(stat -c '%d:%i:%u:%h:%a' -- "$lock") == "$identity" ]] || fail 'Maintenance lock changed.'
+  flock -n 7 || fail 'Another AllTune2 installation or maintenance task is running. Try again when it finishes.'
+}
 help_text(){ cat <<'HELP'
 Usage: sudo /var/www/html/alltune2/setup_alltune2.sh
   --create-private NODE BACKEND_PORT ASTERISK_PORT  Explicit private node selection for nonstandard/ambiguous ASL3 topologies.
@@ -48,9 +61,7 @@ case "${1:-}" in
   --set-admin-password|--auth|--disable-auth)
     installed; action=$1; shift; [[ $# == 0 ]] || fail 'Unexpected login arguments.'
     [[ -f "$APP/config.ini" && ! -L "$APP/config.ini" ]] || fail 'Run normal setup before changing login.'
-    [[ ! -L /run/lock/alltune2-maintenance.lock ]] || fail 'Unsafe maintenance lock.'
-    exec 7>>/run/lock/alltune2-maintenance.lock
-    flock -n 7 || fail 'Another setup or uninstall is running.'
+    lock_maintenance
     if [[ $action == --disable-auth ]]; then
       php "$APP/tools/alltune2_set_admin_password.php" disable || fail 'Unable to disable login.'
       echo 'Web login disabled; existing password hash retained.'; exit 0
@@ -67,9 +78,7 @@ case "${1:-}" in
     else fail 'Usage: --update-hostfiles [--mirror HTTPS_BASE]'; fi;;
   --enable-host-updates|--disable-host-updates)
     installed; action=$1; shift
-    [[ ! -L /run/lock/alltune2-maintenance.lock ]] || fail 'Unsafe maintenance lock.'
-    exec 7>>/run/lock/alltune2-maintenance.lock
-    flock -n 7 || fail 'Another setup or host refresh is running.'
+    lock_maintenance
     /usr/bin/python3 -B - "$APP" "$action" "$@" <<'PYHOSTS'
 import sys,subprocess,importlib.util,json
 from pathlib import Path
@@ -96,7 +105,6 @@ esac
 installed
 [[ $(. /etc/os-release; printf '%s:%s' "${ID:-}" "${VERSION_ID:-}") == debian:13 ]] || fail 'Debian 13 / ASL3 is required.'
 [[ -x /usr/sbin/asterisk ]] || fail 'ASL3 Asterisk is required.'
-[[ ! -L /etc/apache2/conf-enabled/zzzz-alltune2-install-fence.conf && ! -e /etc/apache2/conf-enabled/zzzz-alltune2-install-fence.conf ]] || fail 'An earlier maintenance fence remains; complete recovery first.'
 # Validate options before the package manager. No background work or RF actions.
 args=("$@")
 while [[ $# -gt 0 ]]; do
@@ -107,6 +115,8 @@ while [[ $# -gt 0 ]]; do
     *) fail 'Unexpected installation option.';;
   esac
 done
+lock_maintenance
+ALLTUNE2_SETUP_LOCK_FD=7 /usr/bin/python3 -I -B "$APP/install/native_setup.py" --check-recovery
 printf '\nPlease wait while AllTune2 installs. This may take some time.\n\n'
 packages=(apache2 php libapache2-mod-php php-cli sudo git ca-certificates python3 cron logrotate iproute2 procps util-linux openssl libstdc++6 libcodec2-1.2 zlib1g libzstd1)
 missing=()
@@ -115,14 +125,16 @@ for p in "${packages[@]}"; do
 done
 if (( ${#missing[@]} )); then
   [[ ${ALLTUNE2_SKIP_APT:-0} != 1 ]] || fail 'Missing runtime packages; ALLTUNE2_SKIP_APT is set.'
+  ALLTUNE2_SETUP_LOCK_FD=7 /usr/bin/python3 -I -B "$APP/install/native_setup.py" --preflight-packages "${args[@]}"
   [[ ! -L /var/log/alltune2-setup ]] || fail 'Unsafe installer log directory.'
   install -d -o root -g root -m 0700 /var/log/alltune2-setup
   log=$(mktemp /var/log/alltune2-setup/packages.XXXXXXXX.log)
   if [[ ${INSTALLER_MODE:-quiet} == verbose ]]; then
-    DEBIAN_FRONTEND=noninteractive apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
+    DEBIAN_FRONTEND=noninteractive apt-get update 7>&-
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" 7>&-
   else
-    (export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y "${missing[@]}") >"$log" 2>&1 || fail "Package installation failed; see $log."
+    (export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y "${missing[@]}") 7>&- >"$log" 2>&1 || fail "Package installation failed; see $log."
   fi
 fi
+export ALLTUNE2_SETUP_LOCK_FD=7
 exec /usr/bin/python3 -I -B "$APP/install/native_setup.py" "${args[@]}"
