@@ -35,7 +35,7 @@ Review your configuration before connecting. Set the administrator password usin
 
 ## Updating an Existing Installation
 
-Disconnect from active networks before updating.
+Disconnect from active networks and close the AllTune2 dashboard before updating. Keep the dashboard closed until setup finishes.
 
 ```bash
 cd /var/www/html/alltune2
@@ -43,7 +43,7 @@ sudo git pull origin main
 sudo ./setup_alltune2.sh
 ```
 
-After updating, refresh your browser with Ctrl+F5.
+After updating, refresh your browser with Ctrl+F5. Supported older installations can update directly without installing intermediate releases. If setup fails, retain the reported protected recovery directory.
 
 ## Apache Logging After ASL3 Updates
 

@@ -623,7 +623,7 @@ A plain XLX target requires an unambiguous host and protocol. Confirm the reflec
 
 ## Host-list management
 
-Host lists are stored in `p25d/hostfiles/`, `nxdnd/hostfiles/`, `ysfd/hostfiles/` and `dstard/hostfiles/`. Setup imports existing DVSwitch lists when available and schedules a daily refresh. Local overrides and the last valid lists are preserved. A missing list may prevent reflector lookup.
+Host lists are stored in `p25d/hostfiles/`, `nxdnd/hostfiles/`, `ysfd/hostfiles/` and `dstard/hostfiles/`. Setup prioritizes valid existing DVSwitch host lists and schedules a daily refresh. An authorized HTTPS source provides independent fallback acquisition. Local overrides and the last valid lists are preserved. A missing list may prevent reflector lookup.
 
 ```bash
 sudo /var/www/html/alltune2/setup_alltune2.sh --update-hostfiles
@@ -647,7 +647,7 @@ sudo /var/www/html/alltune2/setup_alltune2.sh --disable-host-updates
 
 ## Setup notes
 
-- Review any missing station IDs or passwords reported by setup. If you use standard YSF only, FCS frequencies and locator are not required.
+- Review the required station IDs and passwords before using each network. If you use standard YSF only, FCS frequencies and locator are not required.
 - A fresh installation alongside existing DVSwitch may require `--retire-legacy`. Use this only when the bridge services have no other clients. Existing legacy software and configuration are retained.
 - For ambiguous private-node settings, review `--plan-native-asterisk`. The explicit `--create-private NODE BACKEND_PORT ASTERISK_PORT` option requires an unused local node and verified ports.
 - Use `--host-mirror HTTPS_BASE` at setup to select an authorized host-list mirror.
