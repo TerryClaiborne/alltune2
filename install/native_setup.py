@@ -141,7 +141,7 @@ LEGACY_BMTD=('alltune2-bmtd.state','alltune2-bmtd.pid','alltune2-bmtd-live.ini')
 def legacy_bmtd_records(root,m,*,proc_root=Path('/proc')):
     directory=root/'run'
     if not exists(directory):return {}
-    m.protected_dir(directory)
+    m.upgrade_runtime_dir(directory)
     paths={name:directory/name for name in LEGACY_BMTD}
     if not any(exists(p) for p in paths.values()):return {}
     # The PID and live INI are still used by current releases. Require the
@@ -151,7 +151,7 @@ def legacy_bmtd_records(root,m,*,proc_root=Path('/proc')):
     for name,p in paths.items():
         st=m.protected_file(p)
         need(0<st.st_size<=(65536 if name.endswith('.ini') else 2048),'Invalid legacy BMTD record: '+name)
-        raw=p.read_bytes();need(os.path.samestat(st,p.lstat()) and len(raw)==st.st_size,'Legacy BMTD record changed')
+        raw=m.upgrade_runtime_bytes(p,limit=65536 if name.endswith('.ini') else 2048);need(os.path.samestat(st,p.lstat()) and len(raw)==st.st_size,'Legacy BMTD record changed')
         records[name]={'sha256':sha(raw),'mode':stat.S_IMODE(st.st_mode),'uid':st.st_uid,'gid':st.st_gid,'mtime_ns':st.st_mtime_ns}
         data[name]=raw
     match=re.fullmatch(rb'active=true\ntarget=[0-9]{1,7}#?\npid=([1-9][0-9]{0,9})\n?',data[LEGACY_BMTD[0]])
@@ -177,7 +177,7 @@ def radio_preflight(root,ep,m,legacy=None,*,creating=False,allow_legacy_records=
     links_idle(root,ep['local_nodes']);m.radio_native_absent()
     roots=(root,) if (root/'run').exists() else ()
     records=legacy_bmtd_records(root,m) if allow_legacy_records and not creating else {}
-    m.radio_markers_clear(roots,Path('/run'),legacy_local=legacy_marker_paths(root,records))
+    m.radio_markers_clear(roots,Path('/run'),legacy_local=legacy_marker_paths(root,records),upgrade_runtime=allow_legacy_records)
     out=m.radio_command(subprocess.run,['/usr/bin/ss','-H','-u','-a','-n','-p']).stdout
     main,private,listen,peer=ep_tuple(ep)
     if creating:
@@ -288,6 +288,7 @@ def prepare_tree(root,stage,configs,m,host,mirror):
     for rel in ('data','logs','run','run/status-cache'):
         p=root/rel
         if exists(p):need(p.is_dir() and p.resolve()==p,'Unsafe runtime directory: '+rel)
+    if exists(root/'run'):m.upgrade_runtime_dir(root/'run')
     cmd('/bin/cp','-a','--reflink=auto','--',root,stage,timeout=240)
     m.protected_dir(stage);os.chmod(stage,0o755)
     uid=pwd.getpwnam('www-data').pw_uid;gid=grp.getgrnam('www-data').gr_gid
@@ -321,8 +322,16 @@ def prepare_tree(root,stage,configs,m,host,mirror):
         if p.name!='.gitkeep':os.chown(p,0,gid);os.chmod(p,0o640)
     for p in (stage/'run').iterdir():
         if p.name=='status-cache':continue
-        if p.name=='alltune2-lifecycle.generation':
-            st=p.lstat();need(stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_gid in (0,gid) and st.st_nlink==1 and not st.st_mode&0o002 and p.resolve()==p and not os.listxattr(p),'Unsafe lifecycle generation')
+        if p.name in ('alltune2-native-lifecycle.lock','alltune2-lifecycle.generation','alltune2-legacy-route.json'):
+            # The live legacy directory and its original inodes remain intact.
+            # Only the private copy, after verified ingress/radio quiescence,
+            # is normalized. Never chown through a symlink or hardlink.
+            m.upgrade_runtime_file(p,web_owned=True,limit=0 if p.name=='alltune2-native-lifecycle.lock' else 2048)
+            if p.name=='alltune2-legacy-route.json':
+                raw=m.upgrade_runtime_bytes(p,web_owned=True)
+                r=json.loads(raw)
+                need(isinstance(r,dict) and set(r)=={'phase','mode','target','grace_until'} and r['phase']=='idle' and r['mode']==r['target']=='' and type(r['grace_until']) in (int,float) and r['grace_until']==0,'Unresolved pre-upgrade route record')
+                m.atomic_bytes(p,raw,0o640,0,gid)
         else:m.protected_file(p)
     lock=stage/'run/alltune2-native-lifecycle.lock'
     if not exists(lock):m.atomic_bytes(lock,b'',0o644,0,gid)
@@ -517,7 +526,7 @@ def rollback(m,b,j):
         if not uninstalling and j.get('legacy_bmtd_records') and (not exists(b/'original') or root==b/'original'):
             records=legacy_bmtd_records(root,m)
             need(records==j['legacy_bmtd_records'],'Original legacy BMTD records changed; recovery withheld')
-        m.radio_markers_clear((root,),Path('/run'),legacy_local=legacy_marker_paths(root,records))
+        m.radio_markers_clear((root,),Path('/run'),legacy_local=legacy_marker_paths(root,records),upgrade_runtime=not uninstalling)
     for u in UNITS:
         s=observe(u)
         if s['load']=='loaded':
@@ -641,7 +650,7 @@ def setup(m,host,options):
             j['rpt_before']=record_file(RPT.read_bytes(),stat.S_IMODE(s.st_mode),s.st_uid,s.st_gid)
         journal(m,b,j);begun=True;fence(m);m.SystemdServices().drain_ingress();no_detached_worker(APP)
         check_plan(ep);need((radio_preflight(APP,ep,m,legacy,creating=creating,allow_legacy_records=True) or {})==stale,'Legacy BMTD records changed during setup')
-        authority=m.config_authority(APP) if (APP/'run/alltune2-native-lifecycle.lock').exists() else contextlib.nullcontext()
+        authority=m.upgrade_runtime_authority(APP) if exists(APP/'run/alltune2-native-lifecycle.lock') else contextlib.nullcontext()
         with authority:
             need((radio_preflight(APP,ep,m,legacy,creating=creating,allow_legacy_records=True) or {})==stale,'Legacy BMTD records changed during setup')
             j['phase']='changing-services';journal(m,b,j)

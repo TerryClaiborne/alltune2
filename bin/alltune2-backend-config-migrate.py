@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from pathlib import Path
 import urllib.request, urllib.parse, functools
-import configparser, csv, io, os, re, stat, sys, tempfile, json, hashlib, fcntl, shutil, contextlib, subprocess, time
+import configparser, csv, io, os, re, stat, sys, tempfile, json, hashlib, fcntl, shutil, contextlib, subprocess, time, pwd, grp
 
 # Line-preserving INI migration for AllTune2 backend configs.
 # Usage: config_migrate.py LIVE EXAMPLE KIND
@@ -1589,7 +1589,70 @@ def radio_command(run, args, *, absent=False):
     return r
 
 
-def radio_markers_clear(roots, runtime, *, legacy_local=()):
+# Installer-only compatibility for the former web-owned runtime directory.
+# This is not a substitute for protected_dir/protected_file in normal runtime
+# or configuration transactions. Old state is never proof of radio idleness.
+def upgrade_runtime_dir(directory):
+    st=directory.lstat()
+    uid=pwd.getpwnam('www-data').pw_uid;gid=grp.getgrnam('www-data').gr_gid
+    need(stat.S_ISDIR(st.st_mode) and directory.resolve()==directory,
+         'Unsafe legacy runtime directory')
+    if st.st_uid==0:
+        protected_dir(directory)
+    else:
+        need(st.st_uid==uid and st.st_gid==gid and stat.S_IMODE(st.st_mode) in (0o755,0o775),
+             'Unexpected legacy runtime directory ownership or mode')
+    need(not os.listxattr(directory),'Extended runtime directory metadata requires review')
+    return st
+
+
+def upgrade_runtime_file(path, *, web_owned=False, limit=2048):
+    st=path.lstat();uid=pwd.getpwnam('www-data').pw_uid;gid=grp.getgrnam('www-data').gr_gid
+    need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and path.resolve()==path and
+         st.st_size<=limit and not st.st_mode&0o7002 and not os.listxattr(path),
+         'Unsafe legacy runtime file: '+path.name)
+    if st.st_uid==0:
+        # The generation token is intentionally writable by www-data.
+        if path.name=='alltune2-lifecycle.generation':
+            need(st.st_gid in (0,gid),'Unexpected lifecycle generation group')
+        else:protected_file(path)
+    else:
+        need(web_owned and st.st_uid==uid and st.st_gid==gid and path.name in
+             ('alltune2-native-lifecycle.lock','alltune2-lifecycle.generation','alltune2-legacy-route.json'),
+             'Unexpected legacy runtime file owner: '+path.name)
+    return st
+
+
+def upgrade_runtime_bytes(path, *, web_owned=False, limit=2048):
+    before=upgrade_runtime_file(path,web_owned=web_owned,limit=limit)
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        now=os.fstat(fd)
+        need(os.path.samestat(before,now) and now.st_nlink==1 and stat.S_ISREG(now.st_mode),
+             'Legacy runtime file changed: '+path.name)
+        data=os.read(fd,limit+1)
+        need(len(data)==now.st_size and len(data)<=limit and os.path.samestat(now,path.lstat()),
+             'Legacy runtime file changed: '+path.name)
+        return data
+    finally:os.close(fd)
+
+
+@contextlib.contextmanager
+def upgrade_runtime_authority(root):
+    directory=root/'run'; d=upgrade_runtime_dir(directory)
+    path=directory/'alltune2-native-lifecycle.lock'
+    before=upgrade_runtime_file(path,web_owned=True,limit=0)
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        need(os.path.samestat(before,os.fstat(fd)), 'Legacy lifecycle lock changed')
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        need(os.path.samestat(before,path.lstat()) and os.path.samestat(d,directory.lstat()),
+             'Legacy lifecycle authority changed')
+        yield
+    finally:os.close(fd)
+
+
+def radio_markers_clear(roots, runtime, *, legacy_local=(), upgrade_runtime=False):
     # Installer-only exemption for exact, independently verified obsolete
     # local records. Global and all other recovery markers remain strict.
     legacy_local=set(legacy_local)
@@ -1599,20 +1662,26 @@ def radio_markers_clear(roots, runtime, *, legacy_local=()):
              ('alltune2-bmtd.state','alltune2-bmtd.pid','alltune2-bmtd-live.ini')},
              'Invalid legacy marker exemption')
     for root in roots:
-        directory=root/'run'; protected_dir(directory)
+        directory=root/'run'
+        if upgrade_runtime:upgrade_runtime_dir(directory)
+        else:protected_dir(directory)
         for name in RADIO_MARKERS:
             need(not os.path.lexists(directory/name) or directory/name in legacy_local,'Unresolved native marker: '+name)
         # M17 intentionally retains an inactive display record after disconnect.
         p=directory/'alltune2-m17d.state'
         if os.path.lexists(p):
-            protected_file(p); need(p.stat().st_size<=2048,'Invalid M17 observation')
-            rows=[line.partition('=') for line in p.read_text().splitlines()]
+            if upgrade_runtime:raw=upgrade_runtime_bytes(p)
+            else:
+                protected_file(p); need(p.stat().st_size<=2048,'Invalid M17 observation');raw=p.read_bytes()
+            rows=[line.partition('=') for line in raw.decode('utf-8').splitlines()]
             values={k:v for k,s,v in rows if s}
             need(len(rows)==len(values) and set(values)=={'active','target','host','port','module'} and values['active']=='false' and all(values[k]=='' for k in ('host','port','module')),'M17 observation not idle')
         p=directory/'alltune2-legacy-route.json'
         if os.path.lexists(p):
-            protected_file(p); need(p.stat().st_size<=2048,'Invalid pre-upgrade route record')
-            r=json.loads(p.read_text())
+            if upgrade_runtime:raw=upgrade_runtime_bytes(p,web_owned=True)
+            else:
+                protected_file(p); need(p.stat().st_size<=2048,'Invalid pre-upgrade route record');raw=p.read_bytes()
+            r=json.loads(raw)
             need(isinstance(r,dict) and set(r)=={'phase','mode','target','grace_until'} and r['phase']=='idle' and r['mode']==r['target']=='' and type(r['grace_until']) in (int,float) and r['grace_until']==0,'Unresolved pre-upgrade route record')
     protected_dir(runtime)
     for name in (*RADIO_MARKERS,'alltune2-m17-recovery.sha256','alltune2-m17-retune-handoff','alltune2-m17-link-ready'):
