@@ -141,6 +141,16 @@ def migration_text(old, ex, kind, *, discovered=None):
                 raise SystemExit('Unrecognized legacy native transport settings; review required before migration.')
             remove_section('tlv')
 
+    # The two-backend releases used a redundant Asterisk executable setting
+    # and TGIF TLV slot metadata. Only the documented historical defaults can
+    # be retired automatically; customized values remain a review condition.
+    if kind in ('bmtd','tgifd') and oldcfg.has_section('tlv'):
+        if oldcfg.has_option('private_node','asterisk_bin') and oldcfg.get('private_node','asterisk_bin').strip().strip(chr(34)).strip(chr(39))=='/usr/sbin/asterisk':
+            remove_key('private_node','asterisk_bin')
+        if kind=='tgifd' and oldcfg.has_option('mmdvm','slots') and oldcfg.get('mmdvm','slots').strip()=='2':
+            remove_key('mmdvm','slots')
+            if not list(current_values()['mmdvm']):remove_section('mmdvm')
+
     if hints is not None:
         fields = {('identity','callsign'), ('native_audio','usrp_host'),
                   ('native_audio','usrp_listen_port'), ('native_audio','usrp_send_port')}
@@ -2324,7 +2334,11 @@ def stage_known_configs(root, destination, *, verified_endpoint=None):
     nxdn_id,nxdn_status=select_nxdn_identity(station,configs['nxdnd'][1])
     for kind,(rel,text,ex) in configs.items():
         out,missing=provision_known(text,ex,kind,ep,station,safecreds,identity,nxdn_id,hotspots.get(kind))
-        outputs[rel]=annotate_config(out,ex); report[kind]={'unfilled_fields':missing}
+        # Publish the canonical migrated candidate, not the raw prefill.
+        # Otherwise recognized aliases validated by preflight survive in the
+        # installed INI, and the next setup can reject the same private file.
+        outputs[rel]=migration_candidate(out,ex,kind) if text.strip() else annotate_config(out,ex)
+        report[kind]={'unfilled_fields':missing}
         if kind in ('bmtd','tgifd','ipsc3d'):
             report[kind]['identity_status']=identity_status
         if kind=='ipsc3d' and text.strip():

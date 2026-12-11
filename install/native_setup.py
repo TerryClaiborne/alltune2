@@ -224,10 +224,23 @@ def select_legacy_handoff(root,ep,m,options,states,report):
     # Do not inspect, stop or disable unrelated legacy services on the normal
     # native path. An occupied port never grants permission to take it over.
     authorized=options.retire_legacy
-    if not authorized and (root/'config.ini').is_file() and all((root/m.BACKENDS[k]).is_file() for k in OLD):
+    if not authorized and (root/'config.ini').is_file() and not any(exists(root/m.BACKENDS[k]) for k in KINDS):
+        m.protected_file(root/'config.ini')
         previous=m.flat_values((root/'config.ini').read_text())
-        authorized=(previous.get('MYNODE')==ep['main'] and previous.get('DVSWITCH_NODE')==ep['private']
-                    and not any((root/m.BACKENDS[k]).exists() for k in KINDS))
+        matching=(previous.get('MYNODE')==ep['main'] and previous.get('DVSWITCH_NODE')==ep['private'])
+        present={k for k in OLD if exists(root/m.BACKENDS[k])}
+        if matching and present==set(OLD):
+            for k in present:m.protected_file(root/m.BACKENDS[k])
+            authorized=True
+        elif matching and present=={'bmtd','tgifd'}:
+            # Releases before IPSC3D/M17D had only two private backend INIs.
+            # Require their actual legacy TLV layout and matching node IDs,
+            # not simply a missing file or an arbitrary occupied UDP port.
+            authorized=True
+            for k in ('bmtd','tgifd'):
+                p=root/m.BACKENDS[k];m.protected_file(p);c=m.parse(p.read_text())
+                def value(section,key):return c.get(section,key,fallback='').strip().strip(chr(34)).strip(chr(39))
+                authorized=authorized and not c.has_section('native_audio') and c.has_section('tlv') and value('tlv','rx_port').isdigit() and 1<=int(value('tlv','rx_port'))<=65535 and value('tlv','tx_host')=='127.0.0.1' and value('private_node','mynode')==ep['main'] and value('private_node','private_node')==ep['private']
         if authorized:report('Existing legacy AllTune2 endpoint selected for verified migration.')
     need(authorized and len(ep['local_nodes'])==2,
          'AllTune2 audio port is in use. Disconnect active radio connections and check the existing audio setup before retrying.')
