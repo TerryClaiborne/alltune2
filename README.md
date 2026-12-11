@@ -83,7 +83,7 @@ Live configuration resides under `/var/www/html/alltune2`. The examples are docu
 | `ysfd/config/ysfd.ini` | YSF/FCS identity, reflector and native audio |
 | `dstard/config/dstard.ini` | D-Star identity, protocol, reflector and native audio |
 
-On a new installation, native D-Star and NXDN are enabled when a station callsign is discovered, and P25 is enabled when a base DMR ID is also known. Existing enable/disable choices are preserved. The new reflector examples retain the receive-only safety defaults; set `receive_only = false` for authorized transmitting when your station configuration is ready. Each has a corresponding `.ini.example` file. Disconnect the active network before changing gain or AGC values; reconnect to load supported changes. Keep private INIs and credentials out of Git.
+On a new installation, native D-Star and NXDN are enabled when a station callsign is discovered, and P25 is enabled when a base DMR ID is also known. Existing enable/disable choices are preserved. New P25D, NXDND, YSFD and DSTARD configurations default to normal transceive (`receive_only = false`). Existing private values are preserved. If an earlier installation created `receive_only = true`, disconnect and review the private INI for that backend; set it to `false` only if you want authorized transmitting. Then reconnect. A deliberate receive-only setting remains supported. Each has a corresponding `.ini.example` file. Disconnect the active network before changing gain or AGC values; reconnect to load supported changes. Keep private INIs and credentials out of Git.
 
 ### M17 Reflectors and AllStar Transmit Timeouts
 

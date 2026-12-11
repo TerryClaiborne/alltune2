@@ -96,7 +96,7 @@ See [Host-list management](#host-list-management) below. Original lists and loca
 | `native_audio.usrp_host` | Local Asterisk audio peer; keep 127.0.0.1. | `127.0.0.1` |
 | `native_audio.usrp_listen_port` | Backend receive UDP port; must match the send port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `34001` |
 | `native_audio.usrp_send_port` | Asterisk receive UDP port; must match the receive port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `32001` |
-| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. Kept true in the example until a real station configuration is confirmed. | `true` |
+| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. New configurations default to transceive; existing private values are preserved. | `false` |
 | `native_audio.rx_gain` | Receive PCM gain multiplier (network to AllStar). 1.0 is unity; larger values raise level before AGC/limiting. Validated numeric range 0.01–20. | `3.0` |
 | `native_audio.tx_gain` | Transmit PCM gain multiplier (AllStar to network). 1.0 is unity; adjust only after an on-air or echo test. Validated numeric range 0.01–20. | `1.0` |
 | `native_audio.agc_enabled` | Enable automatic receive-level control (true/false). Disable only for intentional manual gain testing. | `true` |
@@ -213,7 +213,7 @@ See [Host-list management](#host-list-management) below. Original lists and loca
 | `native_audio.usrp_host` | Local Asterisk audio peer; keep 127.0.0.1. | `127.0.0.1` |
 | `native_audio.usrp_listen_port` | Backend receive UDP port; must match the send port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `34001` |
 | `native_audio.usrp_send_port` | Asterisk receive UDP port; must match the receive port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `32001` |
-| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. Kept true in the example until a real station configuration is confirmed. | `true` |
+| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. New configurations default to transceive; existing private values are preserved. | `false` |
 | `native_audio.rx_gain` | Receive PCM gain multiplier (network to AllStar). 1.0 is unity; larger values raise level before AGC/limiting. Validated numeric range 0.01–20. | `6.0` |
 | `native_audio.tx_gain` | Transmit PCM gain multiplier (AllStar to network). 1.0 is unity; adjust only after an on-air or echo test. Validated numeric range 0.01–20. | `0.5` |
 | `native_audio.agc_enabled` | Enable automatic receive-level control (true/false). Disable only for intentional manual gain testing. | `true` |
@@ -238,7 +238,7 @@ See [Host-list management](#host-list-management) below. Original lists and loca
 | `native_audio.usrp_host` | Local Asterisk audio peer; keep 127.0.0.1. | `127.0.0.1` |
 | `native_audio.usrp_listen_port` | Backend receive UDP port; must match the send port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `34001` |
 | `native_audio.usrp_send_port` | Asterisk receive UDP port; must match the receive port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `32001` |
-| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. Kept true in the example until a real station configuration is confirmed. | `true` |
+| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. New configurations default to transceive; existing private values are preserved. | `false` |
 | `native_audio.rx_gain` | Receive PCM gain multiplier (network to AllStar). 1.0 is unity; larger values raise level before AGC/limiting. Validated numeric range 0.01–20. | `6.0` |
 | `native_audio.tx_gain` | Transmit PCM gain multiplier (AllStar to network). 1.0 is unity; adjust only after an on-air or echo test. Validated numeric range 0.01–20. | `0.5` |
 | `native_audio.agc_enabled` | Enable automatic receive-level control (true/false). Disable only for intentional manual gain testing. | `true` |
@@ -312,7 +312,7 @@ See [Host-list management](#host-list-management) below. Original lists and loca
 | `native_audio.usrp_host` | Local Asterisk audio peer; keep 127.0.0.1. | `127.0.0.1` |
 | `native_audio.usrp_listen_port` | Backend receive UDP port; must match the send port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `34001` |
 | `native_audio.usrp_send_port` | Asterisk receive UDP port; must match the receive port in the private Asterisk USRP channel. Example only; do not copy to a system with a different Asterisk port pair. | `32001` |
-| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. Kept true in the example until a real station configuration is confirmed. | `true` |
+| `native_audio.receive_only` | true disables transmit for bench/listening tests; false permits TX when the operator is licensed and ready. New configurations default to transceive; existing private values are preserved. | `false` |
 | `native_audio.rx_gain` | Receive PCM gain multiplier (network to AllStar). 1.0 is unity; larger values raise level before AGC/limiting. Validated numeric range 0.01–20. | `6.0` |
 | `native_audio.tx_gain` | Transmit PCM gain multiplier (AllStar to network). 1.0 is unity; adjust only after an on-air or echo test. Validated numeric range 0.01–20. | `0.5` |
 | `native_audio.agc_enabled` | Enable automatic receive-level control (true/false). Disable only for intentional manual gain testing. | `true` |

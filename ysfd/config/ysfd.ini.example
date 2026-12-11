@@ -37,7 +37,7 @@ usrp_listen_port = 34001
 ; AllTune2: Asterisk USRP receive port; match the Asterisk channel.
 usrp_send_port = 32001
 ; AllTune2: true blocks TX; false allows TX.
-receive_only = true
+receive_only = false
 ; AllTune2: RX gain multiplier (1.0 = unity; range 0.01-20).
 rx_gain = 6.0
 ; AllTune2: TX gain multiplier (1.0 = unity; range 0.01-20).
