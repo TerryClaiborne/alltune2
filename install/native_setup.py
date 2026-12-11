@@ -403,15 +403,58 @@ def maintenance():
 
 def journal(m,b,j):m.atomic_bytes(b/'journal.json',(json.dumps(j,indent=2,sort_keys=True)+'\n').encode(),0o600,0,0)
 
+def fence_data(m):
+    # Setup already requires a fully stopped shared Apache service before
+    # mutation. Block new requests briefly while old workers finish, rather
+    # than let unrelated new long-lived requests enter during the drain.
+    return m.ingress_fence_bytes((APP,),('/alltune2',))+b'''<LocationMatch "^/">
+    <If "true">
+        AuthMerging And
+        Require all denied
+    </If>
+</LocationMatch>
+'''
+
 def fence(m):
-    data=m.ingress_fence_bytes((APP,),('/alltune2',))
+    data=fence_data(m)
     if exists(FENCE):need(snapshot(FENCE)==record_file(data),'Unknown installation fence')
     else:m.atomic_bytes(FENCE,data,0o644,0,0)
     cmd('/usr/sbin/apache2ctl','configtest')
 
 def unfence(m):
-    if exists(FENCE):need(snapshot(FENCE)==record_file(m.ingress_fence_bytes((APP,),('/alltune2',))),'Unknown installation fence');FENCE.unlink();m.fsync_directory(FENCE.parent)
+    if exists(FENCE):need(snapshot(FENCE)==record_file(fence_data(m)),'Unknown installation fence');FENCE.unlink();m.fsync_directory(FENCE.parent)
     cmd('/usr/sbin/apache2ctl','configtest')
+
+def recover_prepared_ingress(m, prior):
+    # A prepared failure can happen after the fence was loaded, or after
+    # SIGWINCH. Do not equate systemd's active state with usable HTTP.
+    # On Debian graceful-stop removes the pidfile; never reload a parent
+    # already in its irreversible shutdown loop.
+    if prior['active']=='inactive':
+        need(observe(APACHE)['active']=='inactive','Unexpected Apache activation during setup')
+        unfence(m);return
+    # No application or radio mutation occurred. Restore the original
+    # Apache configuration on disk now, even if shutdown is still pending.
+    # This also permits an ordinary subsequent service start.
+    unfence(m)
+    deadline=time.monotonic()+30
+    while True:
+        try:state=observe(APACHE)
+        except RuntimeError:
+            need(time.monotonic()<deadline,'Apache service transition not verified; original configuration restored, resume protected recovery')
+            time.sleep(.25);continue
+        if state['active']=='inactive':
+            set_active(APACHE,'active');m.SystemdServices().ready(APACHE,APP);return
+        need(state['active']=='active','Unexpected Apache state during setup recovery')
+        raw=cmd('/usr/sbin/apache2ctl','-t','-D','DUMP_RUN_CFG')
+        match=re.search(r'^PidFile: "([^"\n]+)"',raw,re.M)
+        need(match is not None,'Apache PID file configuration unavailable; resume protected recovery')
+        try:running_pid=int(Path(match.group(1)).read_text().strip())
+        except (FileNotFoundError,ValueError):running_pid=0
+        if running_pid and running_pid==state['pid']:
+            sc('reload',APACHE);m.SystemdServices().ready(APACHE,APP);return
+        need(time.monotonic()<deadline,'Apache graceful shutdown still pending; original configuration restored, resume protected recovery')
+        time.sleep(.25)
 
 def verify_web_access(m, root=APP):
     # Check effective privileges, not just chmod/chown or sudoers syntax.
@@ -459,8 +502,7 @@ def rollback(m,b,j):
         need([st.st_dev,st.st_ino]==j.get('restore_tree_identity'),'Restored application identity changed; refusing recovery')
     if j['phase']=='prepared':
         # No radio service or application changes have started.
-        unfence(m)
-        if j['services'][APACHE]['active']=='active':set_active(APACHE,'active')
+        recover_prepared_ingress(m,j['services'][APACHE])
         j['phase']='restored';journal(m,b,j);return
     for name,before in j['system_before'].items():
         p=Path(name);need(snapshot(p) in (before,j['system_after'][name]),'System integration changed since setup: '+p.name)

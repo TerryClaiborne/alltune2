@@ -1024,8 +1024,13 @@ def validate_apache_modules(output):
     modules=set(re.findall(r'^\s*([a-zA-Z0-9_]+_module)\s+\((?:shared|static)\)\s*$',output,re.M))
     need({'php_module','mpm_prefork_module'} <= modules,
          'Apache drain requires verified in-process PHP and prefork')
-    need(not modules & {'proxy_fcgi_module','fcgid_module','cgi_module','cgid_module','fastcgi_module','actions_module'},
-         'External request handlers prevent safe Apache drain')
+    # Debian prefork mod_cgi runs ordinary CGI requests through an Apache
+    # worker, which remains in the graceful-drain inventory until the request
+    # finishes. Merely loading mod_cgi is not evidence of a persistent
+    # external request handler. Keep the external-dispatch safeguards and
+    # the independent process, service, detached-worker and radio checks.
+    blocked = modules & {'proxy_fcgi_module','fcgid_module','cgid_module','fastcgi_module','actions_module'}
+    need(not blocked, 'External request handlers prevent safe Apache drain: '+', '.join(sorted(blocked)))
 
 
 def drain_apache(state, inventory, check_handler, graceful_stop, *, timeout=180, clock=time.monotonic, sleep=time.sleep):
@@ -1048,6 +1053,26 @@ def drain_apache(state, inventory, check_handler, graceful_stop, *, timeout=180,
             except RuntimeError: stopped=False # manager may still be deactivating
             if stopped and not inventory():return True
         need(clock()<deadline, 'Apache graceful drain not verified; no forced stop')
+        sleep(min(.25,max(0,deadline-clock())))
+
+
+def prepare_apache_drain(inventory, parent, reload, *, timeout=30, clock=time.monotonic, sleep=time.sleep):
+    """Apply the persistent fence before signalling shutdown. Old workers
+    must finish before shutdown is attempted. A timeout here does not put the
+    Apache parent into its irreversible graceful-stop state. The subsequent
+    full drain is still required: this is not a substitute for it.
+    """
+    main = parent()
+    before = set(inventory())
+    need(main in before, 'Apache parent unavailable before maintenance reload')
+    old = before - {main}
+    reload()
+    deadline = clock()+timeout
+    while True:
+        current = set(inventory())
+        need(parent()==main and main in current, 'Apache parent changed during maintenance reload')
+        if not (current & old) and (not old or current - {main}):return True
+        need(clock()<deadline, 'Apache maintenance reload could not drain existing requests; shutdown not attempted. Close active web sessions and retry.')
         sleep(min(.25,max(0,deadline-clock())))
 
 
@@ -1091,9 +1116,24 @@ class SystemdServices:
             return result.stdout
         def check_handler():
             ctl('configtest');validate_apache_modules(ctl('-M'))
-        return drain_apache(lambda:self.state(SERVICE_INGRESS),
-                            lambda:apache_worker_pids(self.run),check_handler,
-                            lambda:ctl('-k','graceful-stop'))
+        inventory=lambda:apache_worker_pids(self.run)
+        state=lambda:self.state(SERVICE_INGRESS)
+        if state()['active']=='active':
+            check_handler()
+            def parent():
+                r=self.command('show','--property=MainPID','--value',SERVICE_INGRESS)
+                need(r.returncode==0 and re.fullmatch(r'[1-9][0-9]*',r.stdout.strip()) is not None,'Apache parent PID unavailable')
+                return int(r.stdout.strip())
+            def reload():
+                r=self.command('reload',SERVICE_INGRESS)
+                need(r.returncode==0,'Apache maintenance reload failed')
+            includes=ctl('-t','-D','DUMP_INCLUDES')
+            need(any(line.strip().endswith('/'+FENCE_CONF) for line in includes.splitlines()),'Apache maintenance fence not included in configuration')
+            print('Applying Apache maintenance fence and draining existing requests.',flush=True)
+            prepare_apache_drain(inventory,parent,reload)
+            print('Existing Apache requests drained; stopping Apache gracefully.',flush=True)
+        return drain_apache(state, inventory, check_handler,
+                            lambda:ctl('-k','graceful-stop'),timeout=30)
 
     def reload(self):
         need(self.command('daemon-reload').returncode==0, 'Systemd reload failed')
