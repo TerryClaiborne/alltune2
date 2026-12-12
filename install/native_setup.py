@@ -182,7 +182,7 @@ def discard_staged_legacy_bmtd(stage,m,records):
 
 
 def radio_preflight(root,ep,m,legacy=None,*,creating=False,allow_legacy_records=False):
-    links_idle(root,ep['local_nodes']);m.radio_native_absent()
+    links_idle(root,ep['local_nodes']);m.radio_native_absent();legacy_processes_clear(root)
     roots=(root,) if (root/'run').exists() else ()
     records=legacy_bmtd_records(root,m) if allow_legacy_records and not creating else {}
     m.radio_markers_clear(roots,Path('/run'),legacy_local=legacy_marker_paths(root,records),upgrade_runtime=allow_legacy_records)
@@ -208,6 +208,47 @@ def radio_preflight(root,ep,m,legacy=None,*,creating=False,allow_legacy_records=
     else:m.radio_udp_ownership(out,listen,peer,AST)
     return records
 
+def legacy_checkout_seen(root):
+    """A pre-native Git checkout in this installation's local HEAD history."""
+    if not (root/'.git').is_dir() or (root/'.git').is_symlink():return False
+    try:
+        refs=cmd('/usr/bin/git','-C',root,'reflog','--format=%H','-n','64','HEAD').splitlines()
+        for revision in dict.fromkeys(refs[1:]):
+            if not re.fullmatch(r'[0-9a-f]{40,64}',revision):return False
+            names=set(cmd('/usr/bin/git','-C',root,'ls-tree','--name-only',revision,'--','setup_alltune2.sh','api','tgif','bmtd','ipsc3','m17d','p25d','nxdnd','ysfd','dstard').splitlines())
+            if {'setup_alltune2.sh','api'}<=names and not names-{'setup_alltune2.sh','api'}:
+                cmd('/usr/bin/git','-C',root,'merge-base','--is-ancestor',revision,'HEAD')
+                return True
+    except (RuntimeError,OSError,subprocess.TimeoutExpired):pass
+    return False
+
+
+def legacy_processes_clear(root,*,proc=Path('/proc'),runtime=Path('/run')):
+    # HBLink/STFU-era sessions are outside the modern native process inventory.
+    # Do not stop them blindly or infer inactivity from old marker timestamps.
+    for directory,names in ((root/'run',('alltune2-hblink-audio','alltune2-tgif-hblink')),
+                            (runtime,('alltune2-bm-receive',))):
+        for name in names:
+            for suffix in ('.state','.pid'):
+                need(not exists(directory/(name+suffix)),'Unresolved legacy radio session; disconnect using the previous application before setup.')
+    legacy_dirs=(root/'tgif-hblink',root/'stfu')
+    helper=root/'alltune2-bm-receive.sh'
+    def legacy_path(value):
+        path=Path(os.fsdecode(value).removesuffix(' (deleted)'))
+        return path==helper or any(path==d or d in path.parents for d in legacy_dirs)
+    for entry in proc.iterdir():
+        if not entry.name.isdecimal() or int(entry.name)==os.getpid():continue
+        try:
+            exe=os.readlink(entry/'exe');cwd=os.readlink(entry/'cwd');argv=(entry/'cmdline').read_bytes().split(b'\0')
+        except (FileNotFoundError,ProcessLookupError):continue
+        except PermissionError:
+            try:need(entry.stat().st_uid!=0,'Legacy process inventory unavailable')
+            except FileNotFoundError:pass
+            continue
+        need(not legacy_path(exe) and not legacy_path(cwd) and not any(legacy_path(arg) for arg in argv if arg.startswith(b'/')),
+             'Legacy AllTune2 HBLink/STFU process is active; disconnect before setup.')
+
+
 def select_legacy_handoff(root,ep,m,options,states,report):
     """Native setups do not depend on DVSwitch's installed/service state.
     A legacy migration is a distinct operation, authorized only for an
@@ -229,15 +270,17 @@ def select_legacy_handoff(root,ep,m,options,states,report):
         previous=m.flat_values((root/'config.ini').read_text())
         matching=(previous.get('MYNODE')==ep['main'] and previous.get('DVSWITCH_NODE')==ep['private'])
         present={k for k in OLD if exists(root/m.BACKENDS[k])}
-        if matching and present==set(OLD):
+        if matching and not present and legacy_checkout_seen(root):
+            authorized=True
+        elif matching and present==set(OLD):
             for k in present:m.protected_file(root/m.BACKENDS[k])
             authorized=True
-        elif matching and present=={'bmtd','tgifd'}:
-            # Releases before IPSC3D/M17D had only two private backend INIs.
+        elif matching and present in ({'tgifd'},{'bmtd','tgifd'}):
+            # Historical releases had TGIF alone, then BM and TGIF.
             # Require their actual legacy TLV layout and matching node IDs,
             # not simply a missing file or an arbitrary occupied UDP port.
             authorized=True
-            for k in ('bmtd','tgifd'):
+            for k in sorted(present):
                 p=root/m.BACKENDS[k];m.protected_file(p);c=m.parse(p.read_text())
                 def value(section,key):return c.get(section,key,fallback='').strip().strip(chr(34)).strip(chr(39))
                 authorized=authorized and not c.has_section('native_audio') and c.has_section('tlv') and value('tlv','rx_port').isdigit() and 1<=int(value('tlv','rx_port'))<=65535 and value('tlv','tx_host')=='127.0.0.1' and value('private_node','mynode')==ep['main'] and value('private_node','private_node')==ep['private']
@@ -438,15 +481,36 @@ def system_changes(root,m,host_schedule,retire,*,system_root=Path('/')):
     rules={'asterisk':'/usr/sbin/asterisk','asterisk-service':'/usr/bin/systemctl restart asterisk.service','bmtd':str(APP/'bmtd/alltune2-bmtd-helper.sh')+' *','tgifd':str(APP/'tgif/alltune2-tgifd-helper.sh')+' *','m17d':str(APP/'m17d/alltune2-m17d-helper.sh')+' *','ipsc3d':str(APP/'ipsc3/alltune2-ipsc3d-helper.sh')+' *'}
     for name,rule in rules.items():
         p=system('/etc/sudoers.d/alltune2-'+name);data=('www-data ALL=(root) NOPASSWD: '+rule+'\n').encode()
-        if exists(p):need(data.strip() in read_regular(p).splitlines(),'Customized sudoers rule requires review: '+p.name)
+        if exists(p):
+            lines=[l.strip() for l in read_regular(p).splitlines() if l.strip() and not l.lstrip().startswith(b'#')]
+            if name=='asterisk' and lines==[b'www-data ALL=(ALL) NOPASSWD: /usr/sbin/asterisk']:
+                put(p,data,0o440)  # exact old public grant; narrow to root
+            else:need(data.strip() in lines,'Customized sudoers rule requires review: '+p.name)
         else:put(p,data,0o440)
     put('/etc/sudoers.d/alltune2-native-reflectors',(root/'install/sudoers/alltune2-native-reflectors').read_bytes(),0o440)
+    for name,helper in (('bm-receive','alltune2-bm-receive.sh'),('hblink','tgif-hblink/alltune2-hblink-audio-helper.sh')):
+        p=system('/etc/sudoers.d/alltune2-'+name)
+        if exists(p):
+            lines=[l.strip() for l in read_regular(p).splitlines() if l.strip() and not l.lstrip().startswith(b'#')]
+            need(lines==[('www-data ALL=(root) NOPASSWD: '+str(APP/helper)).encode()],
+                 'Customized obsolete AllTune2 grant requires review: '+p.name)
+            out[p]=None
+
     if retire:
         for name,rule in [('mmdvm-bridge','/usr/bin/systemctl start mmdvm_bridge.service'),('ysfgateway','/usr/bin/systemctl start ysfgateway.service, /usr/bin/systemctl stop ysfgateway.service')]:
             p=system('/etc/sudoers.d/alltune2-'+name)
             if exists(p):
                 lines=[l.strip() for l in p.read_text().splitlines() if l.strip() and not l.lstrip().startswith('#')]
                 need(lines==['www-data ALL=(root) NOPASSWD: '+rule],'Customized legacy grant requires review: '+p.name);out[p]=None
+    for name,allowed in (('bm-receive',{'/var/log/alltune2-bm-receive.log',str(APP/'logs/STFU.log')}),
+                         ('stfu',{'/var/log/STFU.log','/var/log/bm-stfu.log'})):
+        p=system('/etc/logrotate.d/alltune2-'+name)
+        if exists(p):
+            lines=[l.strip() for l in read_regular(p).decode().splitlines() if l.strip() and not l.lstrip().startswith('#')]
+            if (len(lines)>=3 and lines[0].endswith('{') and lines[-1]=='}' and
+                set(lines[0][:-1].split()) and set(lines[0][:-1].split())<=allowed and
+                all(re.fullmatch(r'(?:size [0-9]+[kKmMgG]?|daily|rotate [0-9]+|maxage [0-9]+|compress|nocompress|delaycompress|missingok|notifempty|copytruncate|create 0644 root root|su root root)',l) for l in lines[1:-1])):
+                out[p]=None
     for kind in (*OLD,*KINDS):
         p=system('/etc/logrotate.d/alltune2-'+kind)
         if not exists(p):
@@ -482,6 +546,15 @@ def require_no_pending(m):
     if exists(BACKUPS):
         m.protected_dir(BACKUPS)
         for b in sorted(BACKUPS.iterdir()):
+            # Obsolete private-development transaction formats are never
+            # silently discarded or executed by the current installer.
+            if b.name.startswith(('BACKEND-CONFIG-BATCH-','RELEASE-FILES-','SERVICE-STATE-')):
+                m.protected_dir(b);path=b/'transaction.json';m.protected_file(path)
+                try:old=json.loads(path.read_text())
+                except (ValueError,OSError):raise RuntimeError('Unreadable historical recovery record: '+str(path)) from None
+                need(isinstance(old,dict) and old.get('state') in ('COMMITTED','ROLLED_BACK'),
+                     'Historical development recovery requires review: '+str(path))
+                continue
             if not b.name.startswith(('NATIVE-SETUP-V2-','NATIVE-UNINSTALL-V2-')):continue
             m.protected_dir(b)
             path=b/'journal.json'
@@ -727,7 +800,7 @@ def rollback(m,b,j):
         root=APP if exists(APP) else b/'original'
         nodes=list(j['endpoint']['local_nodes'])
         if j.get('rpt_changed') and sha(RPT.read_bytes())==j['endpoint']['candidate_sha256']:nodes.append(j['endpoint']['private'])
-        m.radio_native_absent();links_idle(root,nodes)
+        m.radio_native_absent();links_idle(root,nodes);legacy_processes_clear(root)
         if (root/'run').exists():
             records={}
             if not uninstalling and j.get('legacy_bmtd_records') and (tree_state in ('staged','original-live') or (tree_state=='historical' and (not exists(b/'original') or root==b/'original'))):
@@ -947,8 +1020,8 @@ def setup(m,host,options):
             stage=b/'staged';result=prepare_tree(APP,stage,final,m,host,mirror)
             discard_staged_legacy_bmtd(stage,m,stale)
             payload_check(stage,m)
-            for path in stage.rglob('*.php'):
-                if '.git' not in path.parts and not path.is_symlink():cmd('/usr/bin/php','-l',path)
+            for rel in sorted(m.RELEASE_PAYLOAD):
+                if rel.endswith('.php'):cmd('/usr/bin/php','-l',stage/rel)
             check_plan(ep);need((radio_preflight(APP,ep,m,creating=creating,allow_legacy_records=True) or {})==stale,'Legacy BMTD records changed during setup')
             for p,v in before.items():need(snapshot(p)==v,'System integration changed during setup: '+p.name)
             if creating:

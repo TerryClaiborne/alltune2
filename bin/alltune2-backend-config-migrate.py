@@ -42,6 +42,17 @@ BACKENDS = {
     'dstard': 'dstard/config/dstard.ini',
 }
 
+def configuration_aliases(kind):
+    if kind in ('bmtd','tgifd','ipsc3d'):
+        return [('tlv','rx_port','control','rx_port')] + ([('tlv','inbound_slot','control','inbound_slot')] if kind=='tgifd' else [])
+    if kind=='m17d':
+        return [('usrp','host','native_audio','usrp_host'),
+                ('usrp','listen_port','native_audio','usrp_listen_port'),
+                ('usrp','send_port','native_audio','usrp_send_port')] + [
+                ('audio',key,'native_audio',key) for key in ('rx_gain','tx_gain','agc_enabled')]
+    return []
+
+
 def migration_text(old, ex, kind, *, discovered=None):
     oldcfg=parse(old); excfg=parse(ex)
     # An installer-staged candidate is a source of verified missing values,
@@ -72,7 +83,8 @@ def migration_text(old, ex, kind, *, discovered=None):
             a,z=b
             # consume one preceding blank to avoid piles of whitespace
             if a>0 and not lines[a-1].strip(): a-=1
-            del lines[a:z]
+            notes=[line for line in lines[a:z] if line.lstrip().startswith((';','#'))]
+            lines[a:z]=notes
 
     def remove_key(section,key):
         b=section_bounds(lines,section)
@@ -105,16 +117,7 @@ def migration_text(old, ex, kind, *, discovered=None):
 
     # Migrate recognized aliases before inserting defaults. Conflicts require review.
     # Unknown legacy settings remain intact: their purpose cannot be inferred from a name.
-    if kind in {'bmtd','tgifd','ipsc3d'}:
-        aliases=[('tlv','rx_port','control','rx_port')]
-        if kind=='tgifd': aliases.append(('tlv','inbound_slot','control','inbound_slot'))
-    elif kind=='m17d':
-        aliases=[('usrp','host','native_audio','usrp_host'),
-                 ('usrp','listen_port','native_audio','usrp_listen_port'),
-                 ('usrp','send_port','native_audio','usrp_send_port')]
-        aliases += [('audio',key,'native_audio',key) for key in ('rx_gain','tx_gain','agc_enabled')]
-    else:
-        aliases=[]
+    aliases = configuration_aliases(kind)
     for source,key,target,newkey in aliases:
         if oldcfg.has_option(source,key):
             source_value=oldcfg.get(source,key,raw=True)
@@ -141,15 +144,41 @@ def migration_text(old, ex, kind, *, discovered=None):
                 raise SystemExit('Unrecognized legacy native transport settings; review required before migration.')
             remove_section('tlv')
 
-    # The two-backend releases used a redundant Asterisk executable setting
-    # and TGIF TLV slot metadata. Only the documented historical defaults can
-    # be retired automatically; customized values remain a review condition.
-    if kind in ('bmtd','tgifd') and oldcfg.has_section('tlv'):
+    # Historical compatibility is independent of the TLV section. These
+    # exact retired keys occur in the public history and former setup templates.
+    # The original INIs are retained by normal setup. Custom active paths are
+    # not discarded; default paths can be retired without changing operation.
+    if kind in ('bmtd','tgifd','ipsc3d','m17d'):
         if oldcfg.has_option('private_node','asterisk_bin') and oldcfg.get('private_node','asterisk_bin').strip().strip(chr(34)).strip(chr(39))=='/usr/sbin/asterisk':
             remove_key('private_node','asterisk_bin')
-        if kind=='tgifd' and oldcfg.has_option('mmdvm','slots') and oldcfg.get('mmdvm','slots').strip()=='2':
-            remove_key('mmdvm','slots')
-            if not list(current_values()['mmdvm']):remove_section('mmdvm')
+    if kind in ('tgifd','ipsc3d'):
+        # Native registration no longer consumes RF metadata. Preserve its
+        # original text in concise inert comments rather than silently losing
+        # customized historic fields. Do not accept unknown metadata keys.
+        retired = {'slots'} if kind=='ipsc3d' else {
+            'rx_frequency','tx_frequency','power','color_code','latitude','longitude',
+            'height','location','description','slots','url','version','software'}
+        default_slot = '2' if kind=='tgifd' else '4'
+        if oldcfg.has_section('mmdvm'):
+            notes=[]
+            for key,value in oldcfg.items('mmdvm',raw=True):
+                if key not in retired: continue
+                if key!='slots' or value.strip().strip(chr(34)).strip(chr(39))!=default_slot:
+                    notes.append('; Retired mmdvm.'+key+' = '+value)
+                remove_key('mmdvm',key)
+            if not list(current_values()['mmdvm']):
+                remove_section('mmdvm')
+                if notes: lines.extend(['',*notes])
+    if kind=='m17d':
+        defaults={('private_node','analog_bridge_service'):'analog_bridge',
+                  ('runtime','ready_file'):'/run/alltune2-m17-ready',
+                  ('runtime','retune_file'):'/run/alltune2-m17-retune',
+                  ('runtime','retune_ack_file'):'/run/alltune2-m17-retune-ack',
+                  ('runtime','state_file'):'/var/www/html/alltune2/run/alltune2-m17d.state'}
+        for (section,key),value in defaults.items():
+            if oldcfg.get(section,key,fallback='').strip().strip(chr(34)).strip(chr(39))==value:
+                remove_key(section,key)
+        if current_values().has_section('runtime') and not list(current_values()['runtime']):remove_section('runtime')
 
     if hints is not None:
         fields = {('identity','callsign'), ('native_audio','usrp_host'),
@@ -202,6 +231,9 @@ def migration_text(old, ex, kind, *, discovered=None):
     }
     GENERIC_DEFAULTS={('native_audio',key) for key in AUDIO_DEFAULTS}
     GENERIC_DEFAULTS.update({('logging','packet_debug')})
+    if kind in ('bmtd','tgifd','ipsc3d'):
+        GENERIC_DEFAULTS.add(('control','rx_port'))
+    if kind=='tgifd': GENERIC_DEFAULTS.add(('control','inbound_slot'))
     GENERIC_DEFAULTS.update({('behavior',key) for key in (
         'keepalive_seconds','rx_idle_end_ms','reconnect_delay_seconds','max_missed',
         'receive_timeout_ms','handshake_timeout_seconds','protocol_assert_seconds',
@@ -219,6 +251,13 @@ def migration_text(old, ex, kind, *, discovered=None):
                 missing_review.append(sec+'.'+key)
                 continue
             set_if_missing(sec,key,val)
+    if missing_review:
+        # Earliest BMTD had no hotspot field and never used it for voice.
+        # The current setup permits unconfigured networks; retain a visible
+        # placeholder until a verified registration identity can be discovered.
+        if kind=='bmtd' and 'identity.hotspot_radio_id' in missing_review:
+            set_if_missing('identity','hotspot_radio_id',excfg.get('identity','hotspot_radio_id'))
+            missing_review.remove('identity.hotspot_radio_id')
     if missing_review:
         raise SystemExit('Required configuration discovery or review: '+', '.join(missing_review))
     cfg=current_values()
@@ -338,9 +377,6 @@ def atomic_bytes(path, data, mode, uid, gid):
         if tmp.exists(): tmp.unlink()
 
 
-def digest(data): return hashlib.sha256(data).hexdigest()
-
-
 def need(ok, message):
     if not ok: raise RuntimeError(message)
 
@@ -401,140 +437,7 @@ def config_authority(root):
     finally: os.close(fd)
 
 
-def write_record(transaction, record):
-    atomic_bytes(transaction / 'transaction.json', (json.dumps(record, sort_keys=True) + '\n').encode(), 0o600, 0, 0)
-
-
-def verify_current(live, item, expected):
-    st = protected_file(live)
-    need((stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid) == (item['mode'], item['uid'], item['gid']),
-         'Configuration metadata changed: ' + live.name)
-    need(digest(live.read_bytes()) in expected, 'Unexpected configuration content: ' + live.name)
-
-
-def restore_batch_locked(root, transaction, record):
-    """Rollback only known before/after contents, never overwrite an edit."""
-    need(record['root'] == str(root) and record['state'] == 'PENDING', 'Wrong or inactive configuration transaction')
-    need(isinstance(record['entries'], list) and 0 < len(record['entries']) <= len(BACKENDS), 'Invalid configuration journal')
-    prepared = []; seen = set()
-    for item in record['entries']:
-        kind = item['kind']; need(kind in BACKENDS and kind not in seen, 'Invalid configuration journal backend'); seen.add(kind)
-        live, _ = config_paths(root, BACKENDS[kind]); backup = transaction / (kind + '.before')
-        protected_file(backup); raw = backup.read_bytes()
-        need(digest(raw) == item['before'], 'Configuration backup checksum mismatch: ' + kind)
-        verify_current(live, item, (item['before'], item['after']))
-        prepared.append((live, item, raw))
-    for live, item, raw in prepared:
-        if digest(live.read_bytes()) != item['before']:
-            atomic_bytes(live, raw, item['mode'], item['uid'], item['gid'])
-        verify_current(live, item, (item['before'],))
-    record['state'] = 'ROLLED_BACK'; write_record(transaction, record)
-
-
-def pending_transactions(root, backup_root):
-    protected_dir(backup_root)
-    for path in sorted(backup_root.glob('BACKEND-CONFIG-BATCH-*')):
-        protected_dir(path); journal = path / 'transaction.json'
-        protected_file(journal)
-        record = json.loads(journal.read_text())
-        # Any incomplete transaction must be resolved before another update.
-        need(record.get('state') in ('PENDING', 'COMMITTED', 'ROLLED_BACK'), 'Unknown configuration transaction state')
-        if record['state'] == 'PENDING':
-            need(record.get('root') == str(root), 'Pending configuration transaction for another application root')
-            yield path, record
-
-
-def recover_pending_batch(root, backup_root):
-    """Installer-only API. Call only after service/radio quiescence."""
-    root = Path(root).absolute(); backup_root = Path(backup_root).absolute()
-    with config_authority(root):
-        ensure_no_pending_release(backup_root)
-        pending = list(pending_transactions(root, backup_root))
-        need(len(pending) <= 1, 'Multiple pending configuration transactions require review')
-        for path, record in pending: restore_batch_locked(root, path, record)
-        return len(pending)
-
-
-def apply_existing_batch(root, backup_root):
-    """Installer-only API for existing configs. No CLI activation yet.
-    Caller must first prove all relevant services and radio paths quiesced.
-    Missing optional network configs are reported, never synthesized.
-    A protected journal survives process interruption; recovery is explicit.
-    """
-    root = Path(root).absolute(); backup_root = Path(backup_root).absolute()
-    need(os.geteuid() == 0, 'Configuration transaction requires root')
-    protected_dir(root); protected_dir(backup_root)
-    with config_authority(root):
-        need(not list(pending_transactions(root, backup_root)), 'Pending configuration transaction requires recovery')
-        ensure_no_pending_release(backup_root)
-        changes = []; result = {}
-        for kind, rel in BACKENDS.items():
-            live, example = config_paths(root, rel)
-            if not os.path.lexists(live): result[kind] = 'NEEDS_PROVISIONING'; continue
-            st = protected_file(live); old = read_text(live); new = migration_candidate(old, read_text(example), kind)
-            if new == old: result[kind] = 'UNCHANGED'; continue
-            before = old.encode(); after = new.encode()
-            item = {'kind':kind, 'before':digest(before), 'after':digest(after), 'mode':stat.S_IMODE(st.st_mode), 'uid':st.st_uid, 'gid':st.st_gid}
-            changes.append((live,item,before,after)); result[kind] = 'MIGRATED'
-        if not changes: return result, None
-        # Assemble a private staging directory first. Only a fully durable
-        # journal is published under the discoverable transaction prefix.
-        staging = Path(tempfile.mkdtemp(prefix='.config-batch-stage-', dir=backup_root))
-        transaction = backup_root / ('BACKEND-CONFIG-BATCH-' + staging.name.removeprefix('.config-batch-stage-'))
-        record = {'root':str(root), 'state':'PENDING', 'entries':[item for _,item,_,_ in changes]}
-        try:
-            for live,item,before,after in changes:
-                verify_current(live,item,(item['before'],))
-                atomic_bytes(staging / (item['kind']+'.before'),before,0o600,0,0)
-            write_record(staging,record)
-            need(not os.path.lexists(transaction), 'Configuration backup name collision')
-            os.rename(staging,transaction); fsync_directory(backup_root)
-        finally:
-            if staging.exists(): shutil.rmtree(staging)
-        try:
-            for live,item,before,after in changes:
-                verify_current(live,item,(item['before'],))
-                atomic_bytes(live,after,item['mode'],item['uid'],item['gid'])
-                verify_current(live,item,(item['after'],))
-            # Leave the journal PENDING until the enclosing installer has
-            # verified every other integration step.
-        except Exception:
-            # Keep the durable PENDING journal if rollback itself fails.
-            restore_batch_locked(root,transaction,record)
-            raise
-        return result, transaction
-
-
-def commit_existing_batch(root, backup_root, transaction):
-    """Commit only after the enclosing installer has verified integration.
-    Caller must maintain quiescence until this call succeeds.
-    """
-    root=Path(root).absolute(); backup_root=Path(backup_root).absolute()
-    transaction=Path(transaction).absolute()
-    with config_authority(root):
-        ensure_no_pending_release(backup_root)
-        pending=list(pending_transactions(root, backup_root))
-        need(len(pending)==1 and pending[0][0]==transaction, 'Wrong pending configuration transaction')
-        record=pending[0][1]
-        seen=set()
-        for item in record['entries']:
-            kind=item['kind']; need(kind in BACKENDS and kind not in seen, 'Invalid configuration journal backend'); seen.add(kind)
-            live,_=config_paths(root,BACKENDS[kind])
-            verify_current(live,item,(item['after'],))
-            backup=transaction/(kind+'.before'); protected_file(backup)
-            need(digest(backup.read_bytes())==item['before'],'Configuration backup checksum mismatch: '+kind)
-        record['state']='COMMITTED'
-        try: write_record(transaction,record)
-        except Exception:
-            record['state']='PENDING'; write_record(transaction,record)
-            raise
-
-
-# One enclosing release file transaction. The normal installer is not wired to
-# this API until its real service/ownership fencing is proven. No public write CLI.
-# Only explicitly managed regular files are supported; directories, package
-# installation, symlinks (including systemd enablement), and service state need
-# their own enclosing activation/recovery procedure.
+# Installed payload inventory used by native setup and its rollback checks.
 RELEASE_PAYLOAD = frozenset({
     '.gitignore',
     'LICENSE',
@@ -634,7 +537,6 @@ LEGACY_RELEASE_HOSTS = frozenset(
         'dstard':('DPlus_Hosts.txt','DExtra_Hosts.txt','DCS_Hosts.txt','XLX_DStar_Hosts.txt'),
     }.items() for name in names)
 RELEASE_HOSTS = frozenset(p.replace('/config/', '/hostfiles/') for p in LEGACY_RELEASE_HOSTS)
-RELEASE_APP = RELEASE_PAYLOAD | frozenset(BACKENDS.values()) | RELEASE_HOSTS | LEGACY_RELEASE_HOSTS | {'config.ini'}
 RELEASE_SYSTEM = frozenset({
     'etc/systemd/system/alltune2-reflector@.service',
     'etc/sudoers.d/alltune2-native-reflectors',
@@ -646,153 +548,6 @@ RELEASE_SYSTEM = frozenset({
     'etc/apache2/conf-available/alltune2-polling.conf',
     *('etc/logrotate.d/alltune2-'+kind for kind in BACKENDS),
 })
-
-
-def release_path(root, system_root, key):
-    scope, sep, rel = key.partition(':')
-    need(sep and ((scope == 'app' and rel in RELEASE_APP) or
-                  (scope == 'system' and rel in RELEASE_SYSTEM)),
-         'Unmanaged release path')
-    base = root if scope == 'app' else system_root
-    path = base / rel
-    # All parents up to the selected root must be protected; the transaction
-    # does not create directories or convert their permissions.
-    for parent in path.parents:
-        protected_dir(parent)
-        if parent == base: break
-    return path
-
-
-def file_state(path):
-    if not os.path.lexists(path): return None
-    s = protected_file(path)
-    need(stat.S_IMODE(s.st_mode) <= 0o777, 'Unsupported special permission bits: '+path.name)
-    return {'sha256': digest(path.read_bytes()), 'mode': stat.S_IMODE(s.st_mode),
-            'uid': s.st_uid, 'gid': s.st_gid}
-
-
-def release_state(data, mode, uid=0, gid=0):
-    need(isinstance(data, bytes) and type(mode) is int and 0 <= mode <= 0o777 and not mode & 0o022,
-         'Unsafe release replacement data or mode')
-    need(uid == 0 and type(gid) is int and gid >= 0, 'Unsafe release ownership')
-    return {'sha256':digest(data), 'mode':mode, 'uid':uid, 'gid':gid}
-
-
-def ensure_no_pending_release(backup_root):
-    protected_dir(backup_root)
-    for tx in backup_root.glob('RELEASE-FILES-*'):
-        protected_dir(tx); journal=tx/'transaction.json'; protected_file(journal)
-        need(json.loads(journal.read_text()).get('state') in ('COMMITTED','ROLLED_BACK'),
-             'Pending or invalid release transaction requires recovery')
-
-
-def release_pending(root, system_root, backup_root, physical_root):
-    protected_dir(backup_root)
-    pending = []
-    for tx in sorted(backup_root.glob('RELEASE-FILES-*')):
-        protected_dir(tx); journal = tx / 'transaction.json'; protected_file(journal)
-        record = json.loads(journal.read_text())
-        need(record.get('state') in ('PENDING','COMMITTED','ROLLED_BACK'), 'Invalid release journal state')
-        if record['state'] == 'PENDING':
-            need(record.get('root') == str(root) and record.get('system_root') == str(system_root) and record.get('physical_root') == str(physical_root),
-                 'Pending release for different root')
-            pending.append((tx, record))
-    need(len(pending) <= 1, 'Multiple pending release transactions require review')
-    return pending
-
-
-@contextlib.contextmanager
-def release_authority(root, physical_root, quiescence):
-    # The caller supplies the already verified physical root (DEV historically
-    # shares production's radio lock). Acquire both without waiting or replacing
-    # inodes. The callback MUST verify stopped ingress, controllers and idle
-    # physical endpoints; a lock alone is not a substitute. No public CLI.
-    with contextlib.ExitStack() as stack:
-        for directory in sorted({root, physical_root}):
-            stack.enter_context(config_authority(directory))
-        need(quiescence() is True, 'Installer quiescence not verified')
-        yield
-
-
-def set_release_file(path, data, state):
-    if state is None:
-        if os.path.lexists(path):
-            protected_file(path); path.unlink(); fsync_directory(path.parent)
-    else:
-        need(digest(data) == state['sha256'], 'Release payload checksum mismatch')
-        atomic_bytes(path, data, state['mode'], state['uid'], state['gid'])
-    need(file_state(path) == state, 'Release replacement verification failed: ' + path.name)
-
-
-def release_entries(root, system_root, tx, record, rollback):
-    # Preflight every file, including both backup and desired payload, before
-    # touching any file on recovery. Refuse unrelated administrator edits.
-    entries = record.get('entries'); seen = set(); ready = []
-    need(isinstance(entries,list) and len(entries) <= len(RELEASE_APP)+len(RELEASE_SYSTEM), 'Invalid release journal')
-    # An empty journal is valid only for an explicitly recorded service-only
-    # transaction. Ordinary file transactions must still contain file entries.
-    need((not entries and record.get('service_only') is True) or
-         (bool(entries) and 'service_only' not in record), 'Invalid release journal')
-    for i,item in enumerate(entries):
-        key = item['key']; need(key not in seen, 'Duplicate release entry'); seen.add(key)
-        path = release_path(root,system_root,key)
-        before,after = item['before'],item['after']
-        for label,state in (('before',before),('after',after)):
-            if state is None: continue
-            payload = tx / f'{i}.{label}'; protected_file(payload)
-            data = payload.read_bytes()
-            need(release_state(data,state['mode'],state['uid'],state['gid']) == state,'Release payload verification failed: '+path.name)
-        need(file_state(path) in ((before,after) if rollback else (after,)), 'Unexpected release file: '+path.name)
-        data = (tx/f'{i}.before').read_bytes() if before is not None else b''
-        ready.append((path,before,data))
-    return ready
-
-
-def restore_release_locked(root, system_root, tx, record):
-    need(record['state']=='PENDING','Inactive release transaction')
-    ready = release_entries(root,system_root,tx,record,True)
-    for path,before,data in reversed(ready):
-        if file_state(path) != before: set_release_file(path,data,before)
-    record['state']='ROLLED_BACK'; write_record(tx,record)
-
-
-def plan_payload_edits(root, system_root, payload, baseline, system_edits):
-    """Read-only planning from an explicitly supplied verified release baseline.
-    Source inventory must exactly match the production payload. The caller must
-    authenticate the baseline/payload and hold the installation fence before
-    applying. Private files are never enumerated as replacement inputs.
-    Existing target directories must already have been provisioned safely.
-    """
-    root,system_root,payload,baseline=map(lambda p:Path(p).absolute(),(root,system_root,payload,baseline))
-    def inventory(tree):
-        protected_dir(tree); out=set()
-        for parent,dirs,files in os.walk(tree,followlinks=False):
-            for name in dirs: protected_dir(Path(parent)/name)
-            for name in files:
-                p=Path(parent)/name; protected_file(p); out.add(p.relative_to(tree).as_posix())
-        return out
-    desired=inventory(payload); prior=inventory(baseline)
-    need(desired==RELEASE_PAYLOAD,'Release payload inventory mismatch')
-    need(prior<=RELEASE_PAYLOAD,'Unexpected baseline payload entry; explicit retirement required')
-    edits=[]
-    for rel in sorted(desired):
-        key='app:'+rel; target=release_path(root,system_root,key)
-        old=file_state(target)
-        if rel in prior:
-            need(old is not None and old['sha256']==digest((baseline/rel).read_bytes()),'Unexpected original payload: '+rel)
-        else:
-            need(old is None,'Unexpected new payload destination: '+rel)
-        raw=(payload/rel).read_bytes()
-        # Unchanged files retain actual installed metadata. Changed executable
-        # payloads remain executable; read-only source/documents are readable.
-        mode=0o755 if (rel.endswith(('.py','.sh')) or '/bin/' in rel) else 0o644
-        gid=0
-        if old is not None and old['sha256']==digest(raw):mode,gid=old['mode'],old['gid']
-        edits.append((key,old,raw,mode,gid))
-    for edit in system_edits:
-        need(edit[0].startswith('system:'),'System integration edit required')
-        edits.append(edit)
-    return edits
 
 
 def validated_new_backend(kind, supplied, template, *, allow_unconfigured=False):
@@ -870,138 +625,7 @@ def preflight_new_configs(root, edits, supplied, provisioned_main=None, *, allow
     return True
 
 
-def apply_release_files(root, system_root, backup_root, physical_root, edits, quiescence, *, provisioned_configs=None, provisioned_main=None, journal_unchanged=False, allow_unconfigured=False):
-    """Staged installer file phase, not service activation. Edits are tuples
-    (managed key, expected original state or None, replacement bytes or None,
-    replacement mode, replacement group). Existing INIs are migrated in the
-    same journal. Explicit private input may create missing newer INIs and
-    missing local host data, or supply verified missing fields for existing INIs;
-    the caller must validate provenance and semantics.
-    No separate CP68 batch may be pending. Unknown prior bytes
-    may not be overwritten; caller supplies exact expected original state.
-    """
-    root,system_root,backup_root,physical_root = map(lambda p:Path(p).absolute(),(root,system_root,backup_root,physical_root))
-    need(os.geteuid()==0,'Release transaction requires root')
-    supplied = {} if provisioned_configs is None else provisioned_configs
-    need(isinstance(supplied,dict) and set(supplied)<=set(BACKENDS),'Invalid provisioned configuration inventory')
-    with release_authority(root,physical_root,quiescence):
-        need(not release_pending(root,system_root,backup_root,physical_root),'Pending release requires recovery')
-        services=service_pending(backup_root)
-        need(not services or services[0][1]['phase']=='DRAINED','Service transaction not drained for file installation')
-        need(not list(pending_transactions(root,backup_root)),'Pending configuration transaction requires recovery')
-        changes = []; seen = set(); states = {}; new_examples = {}
-        for key,expected,data,mode,gid in edits:
-            need(key not in seen and key not in ({'app:'+p for p in BACKENDS.values()} | {'app:config.ini'}),'Duplicate or independently edited private config')
-            seen.add(key); path = release_path(root,system_root,key); old = file_state(path)
-            need(old == expected,'Unexpected pre-install file: '+path.name)
-            if key.startswith('app:'):
-                need(key[4:] not in LEGACY_RELEASE_HOSTS, 'Legacy config-directory host paths are recovery-only')
-            if key.startswith('app:') and key[4:] in RELEASE_HOSTS:
-                need(old is None and data is not None and isinstance(data,bytes) and len(data)<=4*1024*1024 and b'\0' not in data,'Refusing to replace or remove existing private host data')
-                data.decode('utf-8-sig')
-            after = None if data is None else release_state(data,mode,0,gid)
-            if key in {'app:'+p+'.example' for p in BACKENDS.values()}:
-                need(data is not None,'Cannot remove backend configuration example')
-                new_examples[key[4:-8]]=data.decode('utf-8')
-                parse(new_examples[key[4:-8]])
-            if key=='app:config.ini.example':
-                need(data is not None,'Cannot remove main configuration example')
-                new_examples['config.ini']=data.decode('utf-8')
-                flat_values(new_examples['config.ini'])
-            if old != after: changes.append((key,path,old,after,data))
-        for kind,rel in BACKENDS.items():
-            live=root/rel; example=Path(str(live)+'.example')
-            for directory in (root,live.parent.parent,live.parent): protected_dir(directory)
-            old=file_state(live)
-            if rel not in new_examples: protected_file(example)
-            if old is None:
-                if kind not in supplied: states[kind]='NEEDS_PROVISIONING'; continue
-                template=new_examples[rel] if rel in new_examples else read_text(example)
-                new,gid=validated_new_backend(kind,supplied[kind],template,allow_unconfigured=allow_unconfigured)
-                after=release_state(new,0o640,0,gid)
-                changes.append(('app:'+rel,live,None,after,new));states[kind]='PROVISIONED';continue
-            before = live.read_bytes(); template = new_examples[rel] if rel in new_examples else read_text(example)
-            discovered = None
-            if kind in supplied:
-                raw,gid=supplied[kind]
-                need(isinstance(raw,bytes) and len(raw)<=1024*1024 and type(gid) is int and gid>=0,'Invalid private configuration input')
-                need(raw!=template.encode(),'Example is not a provisioned configuration')
-                discovered=raw.decode('utf-8')
-            new = migration_candidate(read_text(live),template,kind,discovered=discovered).encode()
-            if before == new: states[kind]='UNCHANGED'; continue
-            after = release_state(new,old['mode'],old['uid'],old['gid'])
-            changes.append(('app:'+rel,live,old,after,new)); states[kind]='MIGRATED'
-        if provisioned_main is not None:
-            raw,gid=provisioned_main
-            need(isinstance(raw,bytes) and len(raw)<=1024*1024 and type(gid) is int and gid>=0,'Invalid private main configuration input')
-            main=root/'config.ini'; old=file_state(main)
-            example_path=root/'config.ini.example'
-            if 'config.ini' not in new_examples: protected_file(example_path)
-            template=new_examples['config.ini'] if 'config.ini' in new_examples else read_text(example_path)
-            before=read_text(main) if old is not None else None
-            new=validated_main_candidate(before,raw.decode('utf-8'),template).encode()
-            after=release_state(new,old['mode'],old['uid'],old['gid']) if old is not None else release_state(new,0o640,0,gid)
-            if old != after: changes.append(('app:config.ini',main,old,after,new))
-        if not changes:
-            if not journal_unchanged: return states,None
-            # A coordinated service repair may have no file changes. Preserve
-            # the durable commit binding, but do not copy unchanged private files.
-            need(len(services)==1 and services[0][1]['phase']=='DRAINED' and
-                 all(s=='UNCHANGED' for s in states.values()),
-                 'Service-only journal requires drained services and complete configuration')
-        staging = Path(tempfile.mkdtemp(prefix='.release-files-stage-',dir=backup_root))
-        tx = backup_root / ('RELEASE-FILES-'+staging.name.removeprefix('.release-files-stage-'))
-        record = {'root':str(root),'system_root':str(system_root),'physical_root':str(physical_root),'state':'PENDING',
-                  'entries':[{'key':key,'before':old,'after':after} for key,_,old,after,_ in changes]}
-        if not changes: record['service_only']=True
-        try:
-            for i,(_,path,old,after,data) in enumerate(changes):
-                need(file_state(path)==old,'File changed during release preparation')
-                if old is not None:
-                    raw=path.read_bytes(); need(digest(raw)==old['sha256'],'Original changed during backup')
-                    atomic_bytes(staging/f'{i}.before',raw,0o600,0,0)
-                if after is not None: atomic_bytes(staging/f'{i}.after',data,0o600,0,0)
-            write_record(staging,record)
-            need(not os.path.lexists(tx),'Release transaction name collision')
-            os.rename(staging,tx); fsync_directory(backup_root)
-        finally:
-            if staging.exists(): shutil.rmtree(staging)
-        try:
-            for _,path,old,after,data in changes:
-                need(file_state(path)==old,'File changed during installation')
-                set_release_file(path,data,after)
-            need(quiescence() is True,'Installer quiescence lost after file replacement')
-        except Exception:
-            # If quiescence was lost, leave the journal pending instead of
-            # restoring files while unknown processes may be using them.
-            if quiescence() is True: restore_release_locked(root,system_root,tx,record)
-            raise
-        return states,tx
-
-
-def finish_release_files(root, system_root, backup_root, physical_root, quiescence, *, commit=False, verify=None, transaction=None):
-    root,system_root,backup_root,physical_root = map(lambda p:Path(p).absolute(),(root,system_root,backup_root,physical_root))
-    with release_authority(root,physical_root,quiescence):
-        pending=release_pending(root,system_root,backup_root,physical_root)
-        if not pending: return False
-        tx,record=pending[0]
-        services=service_pending(backup_root)
-        need(not services or services[0][1]['phase']!='COMMIT_DECIDED', 'Coordinated commit already decided; roll forward only')
-        if commit:
-            need(not services, 'Active service transaction requires coordinated commit')
-            need(transaction is not None and Path(transaction).absolute() == tx,'Wrong pending release transaction')
-            release_entries(root,system_root,tx,record,False)
-            need(verify is not None and verify() is True,'Release integration verification not confirmed')
-            need(quiescence() is True,'Installer quiescence lost before commit')
-            release_entries(root,system_root,tx,record,False)
-            record['state']='COMMITTED'; write_record(tx,record)
-        else: restore_release_locked(root,system_root,tx,record)
-        return True
-
-
-# Staged service transaction. No public mutation CLI. The outer installer
-# MUST provide a persistent ingress/boot fence and a physical-idle verifier.
-# Neither a stopped web service nor this journal alone proves radio quiescence.
+# Service observations for the single native setup transaction.
 SERVICE_INGRESS = 'apache2.service'
 SERVICE_NEW = tuple('alltune2-reflector@'+n+'.service' for n in ('p25d','nxdnd','ysfd','dstard'))
 SERVICE_UNITS = (SERVICE_INGRESS, *SERVICE_NEW)
@@ -1112,11 +736,6 @@ class SystemdServices:
         need(fields.get('ActiveState') in ('active','inactive') and fields.get('UnitFileState') in ('enabled','disabled'), 'Unsupported service state: '+unit)
         return {'load':'loaded','active':fields['ActiveState'],'enabled':fields['UnitFileState']}
 
-    def action(self, verb, unit):
-        need(unit in SERVICE_UNITS and verb in ('start','stop','enable','disable'), 'Unmanaged service action')
-        need(not (verb=='stop' and unit==SERVICE_INGRESS),'Use verified graceful Apache drain')
-        r = self.command(verb, unit)
-        need(r.returncode==0, 'Service command failed: '+verb+' '+unit)
 
     def drain_ingress(self, report=None):
         if report is None:
@@ -1147,8 +766,6 @@ class SystemdServices:
         return drain_apache(state, inventory, check_handler,
                             lambda:ctl('-k','graceful-stop'),timeout=30)
 
-    def reload(self):
-        need(self.command('daemon-reload').returncode==0, 'Systemd reload failed')
 
     def ready(self, unit, root=Path('/var/www/html/alltune2'), *, runtime=Path('/run'), proc_root=Path('/proc')):
         """Actual platform readiness callback for the coordinated installer.
@@ -1234,236 +851,6 @@ def controller_idle_ready(root,kind,pid,*,runtime=Path('/run'),proc_root=Path('/
     return identity
 
 
-def service_snapshot(manager):
-    result = {unit:manager.state(unit) for unit in SERVICE_UNITS}
-    need(result[SERVICE_INGRESS]['load']=='loaded','Apache ingress service unavailable')
-    return result
-
-
-@contextlib.contextmanager
-def service_journal_lock(backup_root):
-    backup_root = Path(backup_root).absolute(); protected_dir(backup_root)
-    fd=os.open(backup_root,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:
-        need(os.path.samestat(backup_root.lstat(),os.fstat(fd)), 'Service backup directory changed')
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        yield backup_root
-    finally: os.close(fd)
-
-
-def service_pending(backup_root):
-    pending=[]
-    for tx in sorted(backup_root.glob('SERVICE-STATE-*')):
-        protected_dir(tx); path=tx/'transaction.json'; protected_file(path)
-        r=json.loads(path.read_text())
-        need(r.get('state') in ('PENDING','COMMITTED','ROLLED_BACK'), 'Invalid service journal state')
-        need(set(r.get('before',{}))==set(SERVICE_UNITS), 'Invalid service journal inventory')
-        need(all(s==SERVICE_ABSENT or (set(s)=={'load','active','enabled'} and s['load']=='loaded' and s['active'] in ('active','inactive') and s['enabled'] in ('enabled','disabled')) for s in r['before'].values()), 'Invalid service journal state values')
-        if r['state']=='PENDING': pending.append((tx,r))
-    need(len(pending)<=1, 'Multiple service journals require review')
-    return pending
-
-
-def begin_service_transaction(backup_root, manager, fence):
-    """Record originals before the first stop. Caller must establish a real
-    persistent fence (not implemented here). Never infer that it exists."""
-    with service_journal_lock(backup_root) as root:
-        need(fence() is True,'Persistent installer fence unverified')
-        need(not service_pending(root),'Pending service transaction requires recovery')
-        ensure_no_pending_release(root)
-        before=service_snapshot(manager)
-        staging=Path(tempfile.mkdtemp(prefix='.service-state-stage-',dir=root))
-        tx=root/('SERVICE-STATE-'+staging.name.removeprefix('.service-state-stage-'))
-        try:
-            write_record(staging,{'state':'PENDING','phase':'SNAPSHOT','before':before})
-            need(not os.path.lexists(tx),'Service transaction name collision')
-            os.rename(staging,tx);fsync_directory(root)
-        finally:
-            if staging.exists():shutil.rmtree(staging)
-        return tx
-
-
-def service_record(root, transaction):
-    pending=service_pending(root)
-    need(len(pending)==1 and pending[0][0]==Path(transaction).absolute(),'Wrong pending service transaction')
-    return pending[0]
-
-
-def service_set(manager, unit, field, desired):
-    if unit==SERVICE_INGRESS and field=='active' and desired=='inactive':
-        need(manager.drain_ingress() is True,'Apache graceful drain unverified')
-        need(manager.state(unit)['active']=='inactive','Apache inactive state unverified')
-        return
-    current=manager.state(unit)
-    need(current['load']=='loaded','Service definition unavailable: '+unit)
-    if current[field]!=desired:
-        verb={'active':{'active':'start','inactive':'stop'},'enabled':{'enabled':'enable','disabled':'disable'}}[field][desired]
-        manager.action(verb,unit)
-    need(manager.state(unit)[field]==desired,'Service state verification failed: '+unit)
-
-
-def stop_managed_services(manager, fence, physical_idle):
-    need(fence() is True,'Persistent installer fence unverified')
-    service_snapshot(manager) # reject ambiguous inventory before first stop
-    service_set(manager,SERVICE_INGRESS,'active','inactive')
-    need(physical_idle() is True,'Physical radio idle not verified; controllers untouched')
-    for unit in SERVICE_NEW:
-        need(fence() is True and physical_idle() is True,'Installer quiescence lost before controller stop')
-        if manager.state(unit)['load']=='loaded':service_set(manager,unit,'active','inactive')
-    need(fence() is True and physical_idle() is True,'Installer quiescence lost')
-    need(all(s['active']=='inactive' for s in service_snapshot(manager).values()),'Managed services not quiescent')
-
-
-def drain_service_transaction(backup_root, transaction, manager, fence, physical_idle):
-    with service_journal_lock(backup_root) as root:
-        tx,r=service_record(root,transaction)
-        need(r['phase'] in ('SNAPSHOT','DRAINED'),'Service phase does not permit initial drain')
-        stop_managed_services(manager,fence,physical_idle)
-        r['phase']='DRAINED';write_record(tx,r)
-
-
-def activate_service_transaction(backup_root, transaction, manager, fence, physical_idle, ready):
-    """Activate four template instances after the file phase. Keep Apache
-    stopped; the caller's persistent fence must still block public ingress.
-    One-time retirement of any transitional installation must already be
-    completed and verified by the separate migration procedure.
-    """
-    with service_journal_lock(backup_root) as root:
-        tx,r=service_record(root,transaction)
-        need(r['phase']=='DRAINED','Service transaction not drained')
-        stop_managed_services(manager,fence,physical_idle)
-        r['phase']='ACTIVATING';write_record(tx,r)
-        manager.reload()
-        for unit in SERVICE_NEW:
-            need(fence() is True and physical_idle() is True,'Activation fence or radio idle lost')
-            service_set(manager,unit,'enabled','enabled')
-            service_set(manager,unit,'active','active')
-            need(ready(unit) is True,'Native controller readiness unverified: '+unit)
-        need(manager.state(SERVICE_INGRESS)['active']=='inactive' and fence() is True and physical_idle() is True,'Activation ingress or radio state unverified')
-        for unit in SERVICE_NEW:
-            need(manager.state(unit)=={'load':'loaded','active':'active','enabled':'enabled'} and ready(unit) is True,'Final native controller readiness unverified: '+unit)
-        r['phase']='ACTIVATED';write_record(tx,r)
-
-
-def prepare_service_rollback(backup_root, transaction, manager, fence, physical_idle):
-    """Run BEFORE reverting unit files, including on interrupted activation.
-    Disable newly introduced instances before their template disappears."""
-    with service_journal_lock(backup_root) as root:
-        tx,r=service_record(root,transaction)
-        need(r['phase']!='COMMIT_DECIDED','Coordinated commit already decided; roll forward only')
-        stop_managed_services(manager,fence,physical_idle)
-        for unit in SERVICE_NEW:
-            need(fence() is True and physical_idle() is True,'Rollback fence or radio idle lost')
-            if manager.state(unit)['load']=='loaded' and r['before'][unit]['load']=='not-found':
-                service_set(manager,unit,'enabled','disabled')
-        r['phase']='ROLLBACK_DRAINED';write_record(tx,r)
-
-
-def restore_service_transaction(backup_root, transaction, manager, fence, physical_idle, files_restored, ready):
-    """Restore enablement and active states only AFTER verified file rollback.
-    Apache is restored last and only while the outer ingress fence remains.
-    An interruption leaves the journal pending for another recovery attempt."""
-    with service_journal_lock(backup_root) as root:
-        tx,r=service_record(root,transaction)
-        need(r['phase']=='ROLLBACK_DRAINED','Service rollback not prepared')
-        need(fence() is True and physical_idle() is True and files_restored() is True,'File rollback or quiescence unverified')
-        manager.reload()
-        for unit,s in r['before'].items():
-            need(manager.state(unit)['load']==s['load'],'Original service definition not restored: '+unit)
-        for unit in (*SERVICE_NEW,SERVICE_INGRESS):
-            s=r['before'][unit]
-            if s['load']=='not-found':continue
-            need(fence() is True and physical_idle() is True,'Rollback fence or radio idle lost')
-            service_set(manager,unit,'enabled',s['enabled'])
-            service_set(manager,unit,'active',s['active'])
-            if s['active']=='active':need(ready(unit) is True,'Restored service readiness unverified: '+unit)
-        need(service_snapshot(manager)==r['before'],'Original service states not restored')
-        r['state']='ROLLED_BACK';write_record(tx,r)
-
-
-def coordinated_file_record(root, system_root, backup_root, physical_root, transaction):
-    tx=Path(transaction).absolute()
-    need(tx.parent==backup_root and tx.name.startswith('RELEASE-FILES-'), 'Invalid coordinated file transaction path')
-    protected_dir(tx); protected_file(tx/'transaction.json')
-    r=json.loads((tx/'transaction.json').read_text())
-    need(r.get('root')==str(root) and r.get('system_root')==str(system_root) and r.get('physical_root')==str(physical_root), 'Coordinated file root mismatch')
-    need(r.get('state') in ('PENDING','COMMITTED'), 'Coordinated file transaction not eligible')
-    return tx,r
-
-
-def verified_activation(manager, before, fence, physical_idle, ready, *, ingress_restored):
-    need(fence() is True and physical_idle() is True,'Activation fence or physical idle unverified')
-    states=service_snapshot(manager)
-    ingress=dict(before[SERVICE_INGRESS])
-    if not ingress_restored: ingress['active']='inactive'
-    need(states[SERVICE_INGRESS]==ingress,'Unexpected ingress state')
-    for unit in SERVICE_NEW:
-        need(states[unit]=={'load':'loaded','active':'active','enabled':'enabled'} and ready(unit) is True,'Native controller readiness unverified: '+unit)
-    if ingress_restored and ingress['active']=='active':
-        need(ready(SERVICE_INGRESS) is True,'Ingress readiness unverified')
-    need(fence() is True and physical_idle() is True,'Activation fence or physical idle lost')
-    return True
-
-
-def commit_coordinated_install(root, system_root, backup_root, physical_root, service_tx, file_tx,
-                               manager, fence, physical_idle, ready, verify):
-    """Internal staged installer API. The service journal records the sole
-    durable commit decision BEFORE either journal is marked committed. File
-    writes and rollback still require drained services. Apache may start for
-    validation only behind an independently persistent fence. On interruption
-    after decision, rerun this API with the SAME journals and fence; never
-    roll back. Drift or lost fence stops recovery without authorizing ingress.
-    Caller owns actual boot fencing and releases it only after verified success.
-    """
-    root,system_root,backup_root,physical_root=map(lambda p:Path(p).absolute(),(root,system_root,backup_root,physical_root))
-    need(os.geteuid()==0,'Coordinated commit requires root')
-    with service_journal_lock(backup_root) as base:
-        stx=Path(service_tx).absolute()
-        need(stx.parent==base and stx.name.startswith('SERVICE-STATE-'),'Invalid coordinated service transaction path')
-        protected_dir(stx);protected_file(stx/'transaction.json')
-        sr=json.loads((stx/'transaction.json').read_text())
-        # Validate all journal inventory/state values, including completed ones.
-        pending=service_pending(base)
-        need(sr.get('state') in ('PENDING','COMMITTED') and sr.get('phase') in ('ACTIVATED','COMMIT_DECIDED','COMMITTED'),'Service transaction not eligible for coordinated commit')
-        need((sr['state']=='PENDING' and len(pending)==1 and pending[0][0]==stx) or (sr['state']=='COMMITTED' and not pending and sr['phase']=='COMMITTED'),'Wrong coordinated service transaction')
-        ftx,fr=coordinated_file_record(root,system_root,base,physical_root,file_tx)
-        binding={'file_transaction':ftx.name,'root':str(root),'system_root':str(system_root),'physical_root':str(physical_root)}
-        if sr['phase']=='ACTIVATED':
-            need(sr['state']=='PENDING' and fr['state']=='PENDING','Premature independent commit')
-            need(release_pending(root,system_root,base,physical_root)==[(ftx,fr)],'Wrong coordinated pending file transaction')
-            need(fence() is True and physical_idle() is True,'Persistent installer fence or radio idle unverified')
-            # Permit a retry if interrupted after starting Apache but BEFORE
-            # the decision. Verify either expected ingress state, not drift.
-            expected=sr['before'][SERVICE_INGRESS]['active']
-            active=manager.state(SERVICE_INGRESS)['active']
-            need(active in ('inactive',expected),'Unexpected ingress activity')
-            verified_activation(manager,sr['before'],fence,physical_idle,ready,ingress_restored=(active==expected))
-            # Check the installed file set before starting ingress. Avoid
-            # holding the radio lock across service start/readiness callbacks.
-            with release_authority(root,physical_root,lambda:fence() is True and physical_idle() is True):
-                release_entries(root,system_root,ftx,fr,False)
-            service_set(manager,SERVICE_INGRESS,'active',expected)
-        else:
-            need(sr.get('commit_binding')==binding,'Coordinated commit binding mismatch')
-            need(sr['state']!='COMMITTED' or fr['state']=='COMMITTED','Inconsistent completed commit')
-        gate=lambda:verified_activation(manager,sr['before'],fence,physical_idle,ready,ingress_restored=True)
-        with release_authority(root,physical_root,gate):
-            # No controller restart under these locks. Readiness and verify
-            # must be observational callbacks, not lifecycle mutations.
-            release_entries(root,system_root,ftx,fr,False)
-            need(verify() is True,'Coordinated integration verification failed')
-            need(gate() is True,'Activation gate lost before commit')
-            release_entries(root,system_root,ftx,fr,False)
-            if sr['phase']=='ACTIVATED':
-                sr['commit_binding']=binding;sr['phase']='COMMIT_DECIDED';write_record(stx,sr)
-            if fr['state']=='PENDING':
-                fr['state']='COMMITTED';write_record(ftx,fr)
-            if sr['state']=='PENDING':
-                sr['state']='COMMITTED';sr['phase']='COMMITTED';write_record(stx,sr)
-            need(gate() is True,'Commit recorded; activation verification lost, retain fence')
-            return True
-
-
 # Persistent *HTTP ingress* fence. No dependency on an application runtime
 # directory or a boot-time marker. The enclosing installer must independently
 # verify physical radio idle, process drainage, actual Apache inclusion and
@@ -1488,103 +875,6 @@ def ingress_fence_bytes(roots, mounts):
     for p in mounts:
         out += f'<LocationMatch "^{re.escape(p)}(?:/|$)">\n'+deny+'</LocationMatch>\n'
     return out.encode('ascii')
-
-
-class InstallationIngressFence:
-    """Staged installer-internal API. A durable unconditional Apache denial.
-
-    `observe` is required to independently verify actual loaded denial and old
-    workers drained, or actual fully stopped ingress. A disk file alone is NOT
-    proof. The file is independent of both application snapshots. No public CLI.
-    `activate` and `release` are caller-orchestrated under the outer installer
-    lock. This class does not control Apache or the radio itself.
-    """
-    def __init__(self, system_root, backup_root, roots, mounts, observe):
-        self.system = Path(system_root).absolute()
-        self.backup = Path(backup_root).absolute()
-        self.roots = tuple(sorted(set(map(str,roots))))
-        self.mounts = tuple(sorted(set(mounts)))
-        self.data = ingress_fence_bytes(self.roots,self.mounts)
-        self.path = self.system/'etc/apache2/conf-enabled'/FENCE_CONF
-        self.record = self.backup/'INSTALL-INGRESS.json'
-        self.observe = observe
-
-    def parents(self):
-        need(os.geteuid()==0,'Ingress fence requires root')
-        protected_dir(self.backup)
-        for p in (self.system,self.system/'etc',self.system/'etc/apache2',self.path.parent):protected_dir(p)
-
-    def expected(self):
-        return {'system_root':str(self.system),'roots':list(self.roots),'mounts':list(self.mounts),
-                'sha256':digest(self.data)}
-
-    def read(self):
-        protected_file(self.record)
-        r=json.loads(self.record.read_text())
-        need(r.get('binding')==self.expected() and r.get('phase') in ('PREPARED','RELEASE_AUTHORIZED','RELEASED'), 'Ingress fence record mismatch')
-        return r
-
-    def write(self,phase):
-        atomic_bytes(self.record,(json.dumps({'binding':self.expected(),'phase':phase},sort_keys=True)+'\n').encode(),0o600,0,0)
-
-    def disk_matches(self):
-        self.parents()
-        if not os.path.lexists(self.path):return False
-        return file_state(self.path)==release_state(self.data,0o644)
-
-    def stage(self):
-        self.parents()
-        with service_journal_lock(self.backup):
-            return self._stage_locked()
-
-    def _stage_locked(self):
-        # Durable intent first; a crash before publication cannot authorize any
-        # mutation. Existing unrelated files are never overwritten.
-        self.parents()
-        if not os.path.lexists(self.record):
-            need(not os.path.lexists(self.path),'Unexpected existing ingress fence')
-            self.write('PREPARED')
-        else:need(self.read()['phase']=='PREPARED','Ingress fence already released or releasing')
-        if os.path.lexists(self.path):need(self.disk_matches(),'Unexpected ingress fence contents')
-        else:atomic_bytes(self.path,self.data,0o644,0,0)
-        need(self.disk_matches(),'Ingress fence publication unverified')
-        return self.path
-
-    def __call__(self):
-        # A failed or lost observation never qualifies as an active fence.
-        try:
-            return (self.read()['phase']=='PREPARED' and self.disk_matches() and self.observe() is True)
-        except (OSError,ValueError,RuntimeError):return False
-
-    def release(self, terminal_verified, apply_unfenced):
-        """Only after outer transaction verifies exact terminal journals and
-        physical/service state. Durable authorization precedes removal. Caller
-        must reload/verify ingress; a failed reload leaves a recoverable record.
-        Never release an unrelated or modified file. No auto-release on error.
-        """
-        self.parents()
-        with service_journal_lock(self.backup):
-            return self._release_locked(terminal_verified,apply_unfenced)
-
-    def _release_locked(self,terminal_verified,apply_unfenced):
-        r=self.read()
-        need(terminal_verified() is True,'Installation completion not verified')
-        need(not service_pending(self.backup),'Pending service transaction blocks ingress release')
-        ensure_no_pending_release(self.backup)
-        for root in self.roots:
-            need(not list(pending_transactions(Path(root),self.backup)),'Pending configuration transaction blocks ingress release')
-        if r['phase']=='PREPARED':
-            need(self() is True,'Active ingress fence unverified')
-            self.write('RELEASE_AUTHORIZED')
-        if r['phase']=='RELEASED':
-            need(not os.path.lexists(self.path),'Released ingress fence unexpectedly present')
-            return True
-        if os.path.lexists(self.path):
-            need(self.disk_matches(),'Unexpected ingress fence contents')
-            self.path.unlink();fsync_directory(self.path.parent)
-        need(apply_unfenced() is True,'Ingress release activation unverified; resume authorized release')
-        self.write('RELEASED')
-        return True
 
 
 # Read-only installer radio observation. An observation is not a persistent
@@ -1771,191 +1061,34 @@ def radio_idle_observation(roots, helper, rpt, main, private, listen, peer, *, r
 # The caller must stage and independently activate the persistent ingress fence,
 # provision protected directories and the lock, and supply real observation
 # callbacks. This is not a public CLI or a replacement for platform provisioning.
-@contextlib.contextmanager
-def install_orchestration_lock(backup_root):
-    # Separate from the child directory's service journal lock. Do not replace
-    # an inode which another installer might already have locked.
-    parent=backup_root.parent
-    protected_dir(parent); protected_dir(backup_root)
-    fd=os.open(parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
-    try:
-        need(os.path.samestat(parent.lstat(),os.fstat(fd)), 'Installation parent changed')
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        yield
-    finally: os.close(fd)
-
-
-def install_journals(root, system_root, backup_root, physical_root):
-    # Only one attempt per backup directory. Completed journals are retained
-    # as evidence, not mistaken for another attempt's recovery records.
-    service_pending(backup_root)
-    release_pending(root,system_root,backup_root,physical_root)
-    need(not list(pending_transactions(root,backup_root)), 'Pending independent configuration transaction')
-    stxs=sorted(backup_root.glob('SERVICE-STATE-*'))
-    ftxs=sorted(backup_root.glob('RELEASE-FILES-*'))
-    need(len(stxs)<=1 and len(ftxs)<=1 and (stxs or not ftxs),'Ambiguous installation journals')
-    def read(paths):
-        if not paths:return None,None
-        tx=paths[0];protected_dir(tx);protected_file(tx/'transaction.json')
-        return tx,json.loads((tx/'transaction.json').read_text())
-    st,sr=read(stxs);ft,fr=read(ftxs)
-    if fr is not None:
-        need(all(fr.get(k)==str(v) for k,v in (('root',root),('system_root',system_root),('physical_root',physical_root))), 'Installation journal root mismatch')
-    return st,sr,ft,fr
-
-
-def orchestrate_install(root, system_root, backup_root, physical_root, edits,
-                        manager, fence, physical_idle, ready, verify, verify_original,
-                        apply_unfenced, *, recover=False, provisioned_configs=None, provisioned_main=None, staged_directory=None, allow_unconfigured=False):
-    """Execute or recover a single preflighted production installation.
-
-    All callbacks are mandatory independent observations except apply_unfenced,
-    which activates the verified unfenced Apache configuration. The fence
-    must be active before this function can take the original service snapshot.
-    On interruption recover=True chooses rollback or roll-forward from the
-    existing durable decision. Never supply new edits to a recovery call.
-    An unverified state retains the fence and records for operator recovery.
-    """
-    root,system_root,backup_root,physical_root=map(lambda p:Path(p).absolute(),(root,system_root,backup_root,physical_root))
-    need(os.geteuid()==0,'Installation requires root')
-    if staged_directory is not None:
-        need(not recover and provisioned_configs is None and provisioned_main is None,'Ambiguous or recovery-time configuration input')
-        provisioned_configs,provisioned_main=staged_config_inputs(root,staged_directory)
-    # Normal platform callers use the concrete service readiness observer.
-    # Explicit callbacks remain available to isolated regression fixtures.
-    if ready is None:
-        need(isinstance(manager,SystemdServices),'Platform readiness adapter required')
-        ready=lambda unit:manager.ready(unit,root)
-    need(isinstance(fence,InstallationIngressFence) and fence.backup==backup_root and fence.system==system_root and str(root) in fence.roots and str(physical_root) in fence.roots,'Installation fence binding mismatch')
-    with install_orchestration_lock(backup_root):
-        st,sr,ft,fr=install_journals(root,system_root,backup_root,physical_root)
-        phase=fence.read()['phase']
-        if not recover:
-            need(st is None and ft is None and phase=='PREPARED','Existing installation requires recovery or a new backup directory')
-            need(fence() is True and physical_idle() is True,'Installation fence or radio idle unverified')
-            # All eight missing configurations require explicit validated private
-            # input, never automatic copying of example identities.
-            supplied={} if provisioned_configs is None else provisioned_configs
-            missing={kind for kind,rel in BACKENDS.items() if file_state(root/rel) is None}
-            need(isinstance(supplied,dict) and missing<=set(supplied)<=set(BACKENDS),'Backend configuration provisioning required or unexpected backend')
-            need(verify_original() is True,'Original installation verification failed')
-            try:
-                # Fail before any service drain if private provisioning is incomplete.
-                preflight_new_configs(root,edits,supplied,provisioned_main,allow_unconfigured=allow_unconfigured)
-                st=begin_service_transaction(backup_root,manager,fence)
-                drain_service_transaction(backup_root,st,manager,fence,physical_idle)
-                drained=lambda: fence() is True and physical_idle() is True and all(s['active']=='inactive' for s in service_snapshot(manager).values())
-                states,ft=apply_release_files(root,system_root,backup_root,physical_root,edits,drained,provisioned_configs=supplied,provisioned_main=provisioned_main,journal_unchanged=True,allow_unconfigured=allow_unconfigured)
-                need(all(s in ('MIGRATED','UNCHANGED','PROVISIONED') for s in states.values()),'Backend configuration provisioning required')
-                need(ft is not None,'No file changes; no installation commit needed')
-                activate_service_transaction(backup_root,st,manager,fence,physical_idle,ready)
-                commit_coordinated_install(root,system_root,backup_root,physical_root,st,ft,manager,fence,physical_idle,ready,verify)
-            except (Exception,SystemExit):
-                # Attempt recovery only using journals, never guessed service
-                # states. If recovery is unsafe, its error propagates and the
-                # independent fence remains. Do not catch process death.
-                _finish_install_orchestration(root,system_root,backup_root,physical_root,manager,fence,physical_idle,ready,verify,verify_original,apply_unfenced)
-                raise
-        else:
-            need(not edits and not provisioned_configs and provisioned_main is None,'Recovery must not introduce new edits')
-        return _finish_install_orchestration(root,system_root,backup_root,physical_root,manager,fence,physical_idle,ready,verify,verify_original,apply_unfenced)
-
-
-def _finish_install_orchestration(root,system_root,backup_root,physical_root,manager,fence,physical_idle,ready,verify,verify_original,apply_unfenced):
-    st,sr,ft,fr=install_journals(root,system_root,backup_root,physical_root)
-    phase=fence.read()['phase']
-    decision=sr is not None and sr.get('phase') in ('COMMIT_DECIDED','COMMITTED')
-    if phase=='RELEASED':
-        # A completed installation may now be actively in use; do not require
-        # current radio idleness merely to report the recorded outcome. But
-        # never accept contradictory terminal journals as a completed commit.
-        if decision:
-            need(sr['state']=='COMMITTED' and sr['phase']=='COMMITTED' and fr is not None and fr['state']=='COMMITTED','Inconsistent released commit')
-            need(sr.get('commit_binding')=={'file_transaction':ft.name,'root':str(root),'system_root':str(system_root),'physical_root':str(physical_root)},'Commit binding mismatch')
-        else:
-            need(sr is None or sr['state']=='ROLLED_BACK','Released fence with non-rolled-back service journal')
-            need(fr is None or fr['state']=='ROLLED_BACK','Released fence with non-rolled-back file journal')
-        need(not os.path.lexists(fence.path),'Released fence unexpectedly present')
-        return 'COMMITTED' if decision else 'ROLLED_BACK'
-    need(physical_idle() is True,'Physical radio idle unverified; retain installation fence')
-    if decision:
-        need(ft is not None,'Commit decision without file journal')
-        if sr['state']!='COMMITTED' or fr['state']!='COMMITTED':
-            need(phase=='PREPARED' and fence() is True,'Commit recovery requires active fence')
-            commit_coordinated_install(root,system_root,backup_root,physical_root,st,ft,manager,fence,physical_idle,ready,verify)
-        def terminal():
-            a,b,c,d=install_journals(root,system_root,backup_root,physical_root)
-            need(a==st and c==ft and b['state']==d['state']=='COMMITTED' and b.get('phase')=='COMMITTED','Installation commit not terminal')
-            need(b.get('commit_binding')=={'file_transaction':ft.name,'root':str(root),'system_root':str(system_root),'physical_root':str(physical_root)},'Commit binding mismatch')
-            release_entries(root,system_root,ft,d,False)
-            states=service_snapshot(manager)
-            need(states[SERVICE_INGRESS]==b['before'][SERVICE_INGRESS] and all(states[u]=={'load':'loaded','active':'active','enabled':'enabled'} for u in SERVICE_NEW),'Committed service state changed')
-            return physical_idle() is True and all(ready(u) is True for u,s in states.items() if s['active']=='active') and verify() is True
-        outcome='COMMITTED'
-    else:
-        need(fr is None or fr['state']!='COMMITTED','File commit without coordinated decision')
-        def files_restored():
-            if ft is not None:
-                _,_,_,r=install_journals(root,system_root,backup_root,physical_root)
-                need(r['state']=='ROLLED_BACK','File rollback not terminal')
-                for p,before,_ in release_entries(root,system_root,ft,r,True):
-                    need(file_state(p)==before,'Original release file not restored: '+p.name)
-            return verify_original() is True
-        if sr is not None and sr['state']=='PENDING':
-            need(phase=='PREPARED' and fence() is True,'Rollback requires active installation fence')
-            prepare_service_rollback(backup_root,st,manager,fence,physical_idle)
-            if fr is not None and fr['state']=='PENDING':
-                drained=lambda:fence() is True and physical_idle() is True and all(s['active']=='inactive' for s in service_snapshot(manager).values())
-                need(finish_release_files(root,system_root,backup_root,physical_root,drained),'File rollback not performed')
-            restore_service_transaction(backup_root,st,manager,fence,physical_idle,files_restored,ready)
-        def terminal():
-            a,b,c,d=install_journals(root,system_root,backup_root,physical_root)
-            need(a==st and c==ft and (b is None or b['state']=='ROLLED_BACK') and (d is None or d['state']=='ROLLED_BACK'),'Rollback not terminal')
-            states=service_snapshot(manager)
-            if b is not None:need(states==b['before'],'Original service state changed')
-            return physical_idle() is True and files_restored() and all(ready(u) is True for u,s in states.items() if s['active']=='active')
-        outcome='ROLLED_BACK'
-    need(fence.release(terminal,apply_unfenced) is True,'Installation fence release unverified')
-    return outcome
 
 
 def annotate_config(text, example, flat=False):
-    """Refresh marked comments and normalize comment punctuation and line endings.
-    Never rewrite a private setting, even if its value contains non-ASCII text.
+    """Keep private live settings concise; documentation belongs in examples.
+
+    Only generated AllTune2 documentation is removed. Operator comments and
+    all assignments (including PHP's hash-prefixed settings) stay verbatim.
+    Verify with the authoritative parser before returning a candidate.
     """
-    def reader(t):
-        return parse(t) if not flat else flat_values(t)
-    before=reader(text); reader(example)
-    comments={}; sec=''; comment=None
-    for line in example.splitlines():
-        t=line.strip()
-        if t.startswith('['): sec=t[1:-1]; comment=None
-        elif t.startswith('; AllTune2: '): comment=t
-        elif t and not t.startswith((';','#')) and '=' in t:
-            if comment: comments[(sec,t.split('=',1)[0].strip())]=comment
-            comment=None
-    lines=[]; sec=''
-    punctuation = str.maketrans({"\u2013":"-", "\u2014":"-", "\u2212":"-",
-        "\u2018":"'", "\u2019":"'", "\u201c":'"', "\u201d":'"',
-        "\u2026":"...", "\u00a0":" "})
-    def ascii_comment(line):
-        # Escape other non-ASCII comment characters rather than dropping text.
-        return line.translate(punctuation).encode('ascii','backslashreplace').decode('ascii')
+    reader = flat_values if flat else parse
+    before = reader(text)
+    reader(example)
+    generated_headers = {
+        '; AllTune2 configuration example. Do not use example identities or credentials.',
+        '; Existing private configuration values must be preserved during updates.',
+    }
+    lines = []
     for line in text.splitlines():
-        t=line.strip()
-        if t.startswith('; AllTune2: '): continue
-        if t.startswith('['): sec=t[1:-1]
-        elif t and not t.startswith((';','#')) and '=' in t:
-            note=comments.get((sec,t.split('=',1)[0].strip()))
-            if note: lines.append(ascii_comment(note))
-        # PHP INI_SCANNER_RAW may interpret a hash-prefixed line containing
-        # an equals sign as a real setting. Preserve such legacy lines
-        # verbatim in the flat main INI, including non-ASCII characters.
-        lines.append(ascii_comment(line) if t.startswith(';') or
-                     (not flat and t.startswith('#')) else line)
-    out='\n'.join(lines)+('\n' if lines else '')
-    after=reader(out)
-    need(before==after,'Comment update would change configuration values')
+        stripped = line.strip()
+        if stripped.startswith('; AllTune2: ') or stripped in generated_headers:
+            continue
+        if not stripped and (not lines or not lines[-1].strip()):
+            continue
+        lines.append(line)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    out = '\n'.join(lines) + ('\n' if lines else '')
+    need(before == reader(out), 'Comment update would change configuration values')
     return out
 
 
@@ -2145,7 +1278,7 @@ def select_nxdn_identity(station, text):
 
 def provisioning_placeholder(value):
     value = value.strip().strip('"\'').strip()
-    return not value or value.upper().startswith(('YOUR_', 'YOUR ')) or value.upper() in ('CHANGE_ME', 'PASSWORD')
+    return not value or value.upper().startswith(('YOUR_', 'YOUR ')) or value.upper() in ('CHANGE_ME', 'PASSWORD', 'YOURCALL')
 
 
 def local_bridge_identity(station, native, *, paths=None):
@@ -2204,15 +1337,17 @@ def local_bridge_identity(station, native, *, paths=None):
         if repeater and re.fullmatch(r'[1-9][0-9]{6,8}',repeater): repeaters.add(repeater)
     base=unique(base_ids)
     if not base: return station,None,{},'dmr-id-missing-or-ambiguous'
-    for kind,radio in observed.items():
-        r=str(int(radio)-1) if kind=='tgifd' else radio
-        if r.startswith(base) and len(r) in (7,8,9): repeaters.add(r)
-        else: return station,base,{},'hotspot-id-review-required'
+    # Preserve each independently configured registration ID. In particular,
+    # a TGIF hotspot need not be the BM registration ID plus one. The old
+    # Analog Bridge convention is eligible only when no native IDs exist.
+    if observed:
+        return station,base,observed,'existing-independent-native-identities'
     repeater=unique(repeaters)
     if not repeater or not repeater.startswith(base): return station,base,{},'hotspot-id-missing-or-ambiguous'
     tgif=str(int(repeater)+1)
     if len(tgif)>9 or not tgif.startswith(base): return station,base,{},'hotspot-id-review-required'
-    return station,base,{'bmtd':repeater,'ipsc3d':repeater,'tgifd':tgif},'matched-local-identity'
+    return station,base,{'bmtd':repeater,'ipsc3d':repeater,'tgifd':tgif},'matched-local-legacy-identity'
+
 
 
 def provision_known(text, example, kind, endpoint, station=None, credentials=None, dmr_id=None, nxdn_id=None, hotspot_id=None):
@@ -2242,12 +1377,18 @@ def provision_known(text, example, kind, endpoint, station=None, credentials=Non
     # new server credentials. Existing custom settings take precedence.
     if fresh:
         text=example; c=parse(text)
+    legacy_fields={(target,newkey):(source,key) for source,key,target,newkey in configuration_aliases(kind) if c.has_option(source,key)}
     generic_audio={'enabled','receive_only','rx_gain','tx_gain','limiter','agc_enabled','agc_target_rms','agc_min_gain','agc_max_gain','agc_attack_ms','agc_release_ms','agc_noise_gate_rms','agc_peak_limit','rx_playout_delay_ms','rx_end_hold_ms'}
     for key in generic_audio:
-        if ex.has_option('native_audio',key) and not c.has_option('native_audio',key): vals['native_audio',key]=ex.get('native_audio',key)
+        if ex.has_option('native_audio',key) and not c.has_option('native_audio',key) and ('native_audio',key) not in legacy_fields: vals['native_audio',key]=ex.get('native_audio',key)
     replacements={}
     for (sec,key),value in vals.items():
         if not ex.has_option(sec,key): continue
+        if (sec,key) in legacy_fields and not c.has_option(sec,key):
+            if (sec,key) in endpoint_keys:
+                legacy=c.get(*legacy_fields[sec,key]).strip().strip(chr(34)).strip(chr(39))
+                need(legacy==value,'Existing legacy endpoint differs; retained for review: '+sec+'.'+key)
+            continue
         need(isinstance(value,str) and not any(ch in value for ch in '\r\n\0'),'Invalid discovered value')
         if c.has_option(sec,key):
             old=c.get(sec,key)
@@ -2290,6 +1431,42 @@ def provision_known(text, example, kind, endpoint, station=None, credentials=Non
     return out,sorted(missing)
 
 
+def legacy_tgif_example(root, example):
+    """Import the selected TGIF peer from the historical HBLink live profile.
+
+    The peer registration ID is not a DMR subscriber ID. Keep the original
+    profile in the protected tree; never use another HBLink peer or master.
+    """
+    path=root/'tgif-hblink/hblink.cfg'
+    if not os.path.lexists(path):return example,None
+    protected_dir(path.parent);need(protected_file(path).st_size<=1024*1024,'Legacy TGIF profile too large')
+    old=configparser.ConfigParser(interpolation=None,strict=True,empty_lines_in_values=False)
+    try:old.read_string(read_text(path))
+    except (configparser.Error,UnicodeError):raise RuntimeError('Legacy TGIF profile syntax requires review; private values retained') from None
+    need(not old.defaults(),'Inherited legacy TGIF profile requires review')
+    if not old.has_section('REPEATER-1'):return example,None
+    peer=old['REPEATER-1']
+    if peer.get('mode','').strip().upper()!='PEER' or peer.get('enabled','').strip().lower() not in ('true','yes','1','on'):return example,None
+    call=peer.get('callsign','').strip().upper()
+    if not re.fullmatch(r'[A-Z0-9/]{3,10}',call) or not any(c.isdigit() for c in call) or call in ('N0CALL','TEST01','YOURCALL'):return example,None
+    radio=peer.get('radio_id','').strip();host=peer.get('master_ip','').strip();port=peer.get('master_port','').strip();key=peer.get('passphrase','').strip()
+    need(re.fullmatch(r'[1-9][0-9]{6,8}',radio) is not None,'Invalid legacy TGIF registration ID; review retained profile')
+    need(re.fullmatch(r'[A-Za-z0-9.-]+',host) is not None and re.fullmatch(r'[0-9]{1,5}',port) is not None and 1<=int(port)<=65535,'Invalid legacy TGIF endpoint; review retained profile')
+    values={('identity','callsign'):call,('identity','hotspot_radio_id'):radio,('tgif','host'):host,('tgif','port'):port}
+    if not provisioning_placeholder(key):
+        need(not any(c in key for c in '\r\n\0'),'Unsupported legacy TGIF credential; review retained profile')
+        values['tgif','security_key']=key
+    section='';lines=[]
+    for line in example.splitlines():
+        text=line.strip()
+        if text.startswith('['):section=text[1:-1]
+        elif not text.startswith((';','#')) and '=' in text:
+            field=text.split('=',1)[0].strip()
+            if (section,field) in values:line=field+' = '+values[section,field]
+        lines.append(line)
+    return '\n'.join(lines)+'\n',call
+
+
 def stage_known_configs(root, destination, *, verified_endpoint=None):
     """Private, non-activating configuration staging for an existing ASL3 node."""
     root=Path(root).absolute(); protected_dir(root)
@@ -2315,6 +1492,12 @@ def stage_known_configs(root, destination, *, verified_endpoint=None):
         c=parse(text);call=c.get('identity','callsign',fallback='').strip(' \"\'').upper()
         if re.fullmatch(r'[A-Z0-9/]{3,10}',call) and any(ch.isdigit() for ch in call) and call not in ('N0CALL','TEST01','YOURCALL'):calls.add(call)
         configs[kind]=(rel,text,read_text(example))
+    legacy_tgif_call=None
+    rel,text,example=configs['tgifd']
+    if not text.strip():
+        example,legacy_tgif_call=legacy_tgif_example(root,example)
+        configs['tgifd']=(rel,text,example)
+        if legacy_tgif_call:calls.add(legacy_tgif_call)
     # Existing native identities take precedence. An explicit ASL CW ID is
     # a fallback only when there is no existing station identity.
     station=next(iter(calls)) if len(calls)==1 else ep.get('station_callsign') if not calls else None
@@ -2333,7 +1516,10 @@ def stage_known_configs(root, destination, *, verified_endpoint=None):
         hotspots={'bmtd':identity+'01','ipsc3d':identity+'01','tgifd':identity+'02'}
     nxdn_id,nxdn_status=select_nxdn_identity(station,configs['nxdnd'][1])
     for kind,(rel,text,ex) in configs.items():
-        out,missing=provision_known(text,ex,kind,ep,station,safecreds,identity,nxdn_id,hotspots.get(kind))
+        backend_station,backend_id=station,identity
+        if kind=='tgifd' and legacy_tgif_call and legacy_tgif_call!=station:
+            backend_station=legacy_tgif_call;backend_id,_=online_dmr_identity(legacy_tgif_call)
+        out,missing=provision_known(text,ex,kind,ep,backend_station,safecreds,backend_id,nxdn_id,hotspots.get(kind))
         # Publish the canonical migrated candidate, not the raw prefill.
         # Otherwise recognized aliases validated by preflight survive in the
         # installed INI, and the next setup can reject the same private file.
@@ -2391,7 +1577,6 @@ def stage_known_configs(root, destination, *, verified_endpoint=None):
         with p.open('x') as f: os.fchmod(f.fileno(),0o600);f.write(content)
     print(json.dumps(report,sort_keys=True,indent=2))
     print('Private staged configurations only; no live settings or services changed.')
-
 
 
 def staged_config_inputs(root, directory):

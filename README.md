@@ -43,6 +43,32 @@ sudo git pull origin main
 sudo ./setup_alltune2.sh
 ```
 
+If Git refuses an update because an older release tracked your edited `data/favorites.txt`, do not discard your Favorites or reset the repository. With the dashboard closed, use this alternative **only for that specific conflict**:
+
+```bash
+sudo bash <<'PRESERVE_FAVORITES'
+set -euo pipefail
+umask 077
+cd /var/www/html/alltune2
+git ls-files --error-unmatch data/favorites.txt >/dev/null
+[[ -d data && ! -L data && -f data/favorites.txt && ! -L data/favorites.txt ]]
+install -d -m 0700 /var/backups/alltune2
+saved=$(mktemp -d /var/backups/alltune2/FAVORITES-XXXXXXXX)
+cp -a -- data/favorites.txt "$saved/favorites.txt"
+echo "Protected Favorites: $saved/favorites.txt"
+git restore --source=HEAD --worktree -- data/favorites.txt
+if ! (umask 022; git pull --ff-only origin main); then
+    cp -a -- "$saved/favorites.txt" data/favorites.txt
+    exit 1
+fi
+mkdir -p data
+cp -a -- "$saved/favorites.txt" data/favorites.txt
+./setup_alltune2.sh
+PRESERVE_FAVORITES
+```
+
+Keep the protected Favorites copy until you have confirmed your update. Do not use this procedure to discard other local changes.
+
 After updating, refresh your browser with Ctrl+F5. Supported older installations can update directly without installing intermediate releases. If setup fails, retain the reported protected recovery directory.
 
 ## Apache Logging After ASL3 Updates
