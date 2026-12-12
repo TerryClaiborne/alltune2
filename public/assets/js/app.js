@@ -2693,7 +2693,7 @@
             },
             YSF: {
                 name: 'YSF',
-                target: 'a YSF room, reflector ID, host:port, or FCS room',
+                target: 'a YSF reflector number (e.g. 00074), an FCS room number (e.g. FCS00106), or a host:port address',
                 extra: ' AllTune2 starts native YSFD and loads the configured private node automatically.',
                 disconnect: 'Disconnect retires native YSFD and verifies restoration of the audio path.',
             },

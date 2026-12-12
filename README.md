@@ -115,7 +115,7 @@ Normal setup and update leave existing authentication settings unchanged. The in
 | **TGIF** | Talkgroup number or Favorite. Select another TG and Connect to change. |
 | **M17** | Reflector and module selection or Favorite. M17D uses its native audio path and configurable gain/AGC settings. |
 | **IPSC3** | Talkgroup number or Favorite. Select another TG and Connect to change; the active IPSC3 server is selected in `ipsc3d.ini`. |
-| **YSF** | YSF reflector ID/name, FCS room, or hostname:port. |
+| **YSF** | Enter a YSF reflector number (e.g. `00074`, without the YSF prefix), an FCS room number (e.g. `FCS00106`), or a `host:port` address. |
 | **D-Star** | REF, XRF, DCS or XLX reflector and module; requires `DSTAR_ENABLED=1`. |
 | **P25** | Reflector talkgroup; requires `P25_ENABLED=1`. |
 | **NXDN** | Reflector talkgroup; requires `NXDN_ENABLED=1`. |
@@ -153,6 +153,7 @@ Your personal list is stored at `/var/www/html/alltune2/data/favorites.txt`. A n
 | **M17 does not connect or audio is missing** | `m17d/config/m17d.ini`, `logs/m17d.log`. Run `sudo /var/www/html/alltune2/m17d/alltune2-m17d-helper.sh status`. Confirm callsign, node values, `[native_audio]` ports/gain/AGC, and Codec2 runtime. |
 | **IPSC3 does not connect or audio/identity is wrong** | `ipsc3/config/ipsc3d.ini`, `logs/ipsc3d.log`. Run `sudo /var/www/html/alltune2/ipsc3/alltune2-ipsc3d-helper.sh status`. Confirm server/security key, gateway DMR ID, separate hotspot/repeater ID, node values, and `[native_audio]` settings. |
 | **YSF / D-Star / P25 / NXDN missing** | Check the applicable enable flag, the native backend INI and reflector hostfiles. |
+| **YSF or FCS room will not connect** | Check the room number and try another room. Some listed rooms may be offline. |
 | **Native backend audio too loud / too quiet** | Adjust the backend's `[native_audio] rx_gain` / `tx_gain`. AGC is enabled by default to reduce talker-to-talker level variation. |
 | **YSF / D-Star / P25 / NXDN audio problem** | Check the native backend INI, USRP ports and audio settings. |
 | **YSF works but setup warns about YSFD** | Review FCS frequencies and locator if you use FCS. Standard YSF does not need those settings. |
