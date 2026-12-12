@@ -8,26 +8,26 @@ callsign = YOUR_CALLSIGN
 [ysf]
 ; AllTune2: YSF transport: ysf or fcs; the dashboard selects the effective protocol.
 protocol = ysf
-; AllTune2: Network server hostname or IPv4 address.
-host = YOUR_REFLECTOR_HOST
+; AllTune2: Initial stored host; the dashboard supplies the actual reflector host.
+host = 127.0.0.1
 ; AllTune2: Network server UDP port (1-65535).
 port = 42000
-; AllTune2: Destination selected by the dashboard.
-target = YOUR_YSF_TARGET
+; AllTune2: Initial stored target; the dashboard selects the actual destination.
+target = LAB
 ; AllTune2: YSF transmit voice mode: dn or vw. Receive detects supported voice modes automatically.
 tx_mode = dn
 ; AllTune2: YSF digital group ID; 0 is the supplied default.
 dgid = 0
 
 [fcs]
-; AllTune2: FCS radio ID from your confirmed subscriber/network account, not an extended hotspot ID.
-radio_id = YOUR_FCS_RADIO_ID
-; AllTune2: FCS station receive frequency in Hz, from your own station configuration.
-rx_frequency = YOUR_RX_FREQUENCY_HZ
-; AllTune2: FCS station transmit frequency in Hz, from your own station configuration.
-tx_frequency = YOUR_TX_FREQUENCY_HZ
-; AllTune2: Your actual six-character Maidenhead locator for FCS; never fabricate station location.
-locator = YOUR_GRID_LOCATOR
+; AllTune2: Your registered seven-digit DMR subscriber ID, not an extended hotspot ID. Setup fills it when known.
+radio_id = YOUR_DMR_ID
+; AllTune2: Informational FCS receive frequency in Hz; default 438800000. Edit for your station.
+rx_frequency = 438800000
+; AllTune2: Informational FCS transmit frequency in Hz; default 438800000. Does not tune a radio.
+tx_frequency = 438800000
+; AllTune2: Generic central-US grid, not your location. Enter your actual six-character uppercase Maidenhead locator: https://k7fry.com/grid/
+locator = EM09RT
 
 [native_audio]
 ; AllTune2: Local Asterisk USRP address (loopback).

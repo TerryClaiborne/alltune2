@@ -316,7 +316,33 @@ def validate_configs(root,staged,ep,m):
             if kind in ('p25d','nxdnd') and m.provisioning_placeholder(val('identity','source_id')):c['identity']['source_id']='1'
             c[sec]['host']='192.0.2.10'
             if kind in ('p25d','nxdnd'):c[sec].update(mode='reflector',talkgroup='12',port='41000' if kind=='p25d' else '65000')
-            elif kind=='ysfd':c[sec].update(protocol='ysf',target='12345',port='42000');c.remove_section('fcs')
+            elif kind=='ysfd':
+                # Validate the effective FCS configuration before stripping
+                # its fields for ordinary YSF. The actual daemon parser is
+                # used with a documentation-only address; no network I/O.
+                # A genuinely undiscovered subscriber ID is allowed only in
+                # a test input, as for the other optional native networks.
+                # Never write this synthetic identity to the staged/live INI.
+                radio_id=c.get('fcs','radio_id',fallback='')
+                if m.ysfd_initial_missing('fcs','radio_id',radio_id):c['fcs']['radio_id']='1'
+                for key,maximum in (('radio_id',9999999),('rx_frequency',999999999),('tx_frequency',999999999)):
+                    value=c.get('fcs',key,fallback='').lstrip('0')
+                    need(re.fullmatch(r'[0-9]{1,9}',value) is not None and 1<=int(value)<=maximum,
+                         'Invalid YSFD fcs.'+key+'; review ysfd/config/ysfd.ini (frequencies in Hz; registered DMR subscriber ID)')
+                need(re.fullmatch(r'[A-R]{2}[0-9]{2}[A-X]{2}',c.get('fcs','locator',fallback='')) is not None,
+                     'Invalid YSFD fcs.locator; use an uppercase six-character Maidenhead grid in ysfd/config/ysfd.ini')
+                # The existing FCS wire format accepts at most six callsign
+                # characters; YSF accepts longer callsigns (e.g. suffixes).
+                # Validate metadata with a test-only callsign in that case,
+                # then validate ordinary YSF with the actual callsign. Keep
+                # such installations usable and report the FCS limitation.
+                ysf_call=c['identity']['callsign']
+                if len(ysf_call)>6:c['identity']['callsign']='N0CALL'
+                c[sec].update(protocol='fcs',target='FCS00334',port='62500')
+                with tempfile.NamedTemporaryFile(mode='w',dir=staged.parent,prefix='validate-',suffix='.ini') as f:
+                    c.write(f);f.flush();cmd(root/kind/'bin'/f'{kind}-{arch}','--validate-config',f.name)
+                c['identity']['callsign']=ysf_call
+                c[sec].update(protocol='ysf',target='12345',port='42000');c.remove_section('fcs')
             else:c[sec].update(protocol='dplus',target='REF030 E',port='20001')
             with tempfile.NamedTemporaryFile(mode='w',dir=staged.parent,prefix='validate-',suffix='.ini') as f:
                 c.write(f);f.flush();cmd(root/kind/'bin'/f'{kind}-{arch}','--check-config' if kind=='dstard' else '--validate-config',f.name)
@@ -1017,6 +1043,10 @@ def setup(m,host,options):
             # Re-stage after ingress is stopped, so we never overwrite a
             # private configuration changed during the preparation window.
             final=b/'final-configs';stage_config(final);validate_configs(APP,final,ep,m)
+            ysf_final=m.parse((final/'ysfd/config/ysfd.ini').read_text())
+            fcs_id_missing=m.ysfd_initial_missing('fcs','radio_id',ysf_final.get('fcs','radio_id',fallback=''))
+            fcs_call=ysf_final.get('identity','callsign',fallback='')
+            fcs_call_too_long=not m.provisioning_placeholder(fcs_call) and len(fcs_call)>6
             stage=b/'staged';result=prepare_tree(APP,stage,final,m,host,mirror)
             discard_staged_legacy_bmtd(stage,m,stale)
             payload_check(stage,m)
@@ -1077,8 +1107,12 @@ def setup(m,host,options):
     print('Dashboard: '+dashboard_url(),flush=True)
     print('To set your administrator password:')
     print('sudo /var/www/html/alltune2/setup_alltune2.sh --set-admin-password')
-    # Missing station settings (including FCS) are documented in the README
-    # and private setup diagnostics, not repeated in ordinary console output.
+    if fcs_id_missing:
+        print('WARNING: FCS requires your registered DMR subscriber ID in ysfd/config/ysfd.ini; standard YSF does not require it.',flush=True)
+    if fcs_call_too_long:
+        print('WARNING: FCS currently supports callsigns up to six characters; the configured callsign is preserved for standard YSF.',flush=True)
+    # Other missing station settings are documented in the configuration
+    # guide and private setup diagnostics.
     unavailable=[name for name,rec in sorted(result.items()) if rec['status'] in ('unavailable','commit-unverified')]
     if unavailable:print('WARNING: Some reflector host lists are unavailable. See '+str(log),flush=True)
 

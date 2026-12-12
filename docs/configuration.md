@@ -496,12 +496,12 @@ sudo nano /var/www/html/alltune2/ysfd/config/ysfd.ini
 |---|---|---|
 | `[identity]` | `callsign` | Your callsign |
 | `[ysf]` | `protocol` | `ysf` or `fcs`, selected by the dashboard |
-| `[ysf]` | `host / port / target` | Reflector or room destination |
+| `[ysf]` | `host / port / target` | Initial stored destination (`127.0.0.1`, `42000`, `LAB`); dashboard supplies the actual destination |
 | `[ysf]` | `tx_mode` | `dn` or `vw` |
 | `[ysf]` | `dgid` | Digital group ID; default `0` |
-| `[fcs]` | `radio_id` | Your FCS radio ID |
-| `[fcs]` | `rx_frequency / tx_frequency` | Your station frequencies in Hz |
-| `[fcs]` | `locator` | Your six-character Maidenhead grid locator |
+| `[fcs]` | `radio_id` | Your registered seven-digit DMR subscriber ID (not a hotspot ID); setup fills it when known |
+| `[fcs]` | `rx_frequency / tx_frequency` | Informational station frequencies in Hz; editable default `438800000` for both |
+| `[fcs]` | `locator` | Uppercase six-character Maidenhead grid; editable generic default `EM09RT` (central US) |
 
 Complete example ([view annotated template](../ysfd/config/ysfd.ini.example)):
 
@@ -511,17 +511,17 @@ callsign=YOUR_CALLSIGN
 
 [ysf]
 protocol=ysf
-host=YOUR_REFLECTOR_HOST
+host=127.0.0.1
 port=42000
-target=YOUR_YSF_TARGET
+target=LAB
 tx_mode=dn
 dgid=0
 
 [fcs]
-radio_id=YOUR_FCS_RADIO_ID
-rx_frequency=YOUR_RX_FREQUENCY_HZ
-tx_frequency=YOUR_TX_FREQUENCY_HZ
-locator=YOUR_GRID_LOCATOR
+radio_id=YOUR_DMR_ID
+rx_frequency=438800000
+tx_frequency=438800000
+locator=EM09RT
 
 [native_audio]
 usrp_host=127.0.0.1
@@ -540,7 +540,9 @@ agc_noise_gate_rms=250
 agc_peak_limit=22000
 ```
 
-**FCS only:** Enter the FCS radio ID, frequencies and locator if you use FCS. Missing FCS frequencies or locator do not prevent standard YSF operation. Keep `receive_only=false` for normal two-way operation.
+Setup uses existing station identity and verified Asterisk audio endpoint discovery, including when DVSwitch is not installed. The USRP ports shown above are examples; your existing verified endpoint may differ. The dashboard resolves each YSF or FCS destination at connection time. `127.0.0.1` and `LAB` are initial stored values, not a reflector to connect to.
+
+**FCS only:** Setup fills the registered DMR subscriber ID when it can verify it. If it remains unconfigured, enter your own ID before using FCS. There is no separate FCS ID to obtain and no physical radio is required. Setup initializes missing, blank and recognized old frequency/grid placeholders; valid existing custom values are retained. The two `438800000` Hz (438.8 MHz) defaults are informational and do not tune a radio. `EM09RT` is a generic central-US location, not your actual station location. Change those three fields to your own station information as appropriate. Find your six-character Maidenhead locator using the [interactive grid map](https://k7fry.com/grid/) and enter it in uppercase. Disconnect the network before editing and preserve a private backup of your INI. The current FCS protocol implementation accepts callsigns of up to six characters; longer callsigns remain usable with standard YSF. Setup preserves them and reports the FCS limitation. Standard YSF does not use the FCS fields. Keep `receive_only=false` for normal two-way operation.
 
 ## 9. D-Star — `dstard.ini`
 
@@ -647,7 +649,7 @@ sudo /var/www/html/alltune2/setup_alltune2.sh --disable-host-updates
 
 ## Setup notes
 
-- Review the required station IDs and passwords before using each network. If you use standard YSF only, FCS frequencies and locator are not required.
+- Review the required station IDs and passwords before using each network. FCS frequency and locator defaults are initialized by setup and can be customized; standard YSF does not use those fields.
 - A fresh installation alongside existing DVSwitch may require `--retire-legacy`. Use this only when the bridge services have no other clients. Existing legacy software and configuration are retained.
 - For ambiguous private-node settings, review `--plan-native-asterisk`. The explicit `--create-private NODE BACKEND_PORT ASTERISK_PORT` option requires an unused local node and verified ports.
 - Use `--host-mirror HTTPS_BASE` at setup to select an authorized host-list mirror.

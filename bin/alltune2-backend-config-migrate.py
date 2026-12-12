@@ -42,6 +42,30 @@ BACKENDS = {
     'dstard': 'dstard/config/dstard.ini',
 }
 
+# Only these stored YSFD values are safe to initialize from the example.
+# Dashboard destinations are resolved at connection time. FCS frequencies
+# and locator are editable informational defaults, not discovered RF/location.
+# Missing identity stays visibly unconfigured until verified discovery.
+YSFD_INITIAL_FIELDS = {
+    ('identity','callsign'): {'YOUR_CALLSIGN'},
+    ('ysf','protocol'): set(),
+    ('ysf','host'): {'YOUR_REFLECTOR_HOST'},
+    ('ysf','port'): set(),
+    ('ysf','target'): {'YOUR_YSF_TARGET'},
+    ('ysf','tx_mode'): set(),
+    ('ysf','dgid'): set(),
+    ('fcs','radio_id'): {'YOUR_FCS_RADIO_ID','YOUR_DMR_ID'},
+    ('fcs','rx_frequency'): {'YOUR_RX_FREQUENCY_HZ'},
+    ('fcs','tx_frequency'): {'YOUR_TX_FREQUENCY_HZ'},
+    ('fcs','locator'): {'YOUR_GRID_LOCATOR'},
+}
+
+
+def ysfd_initial_missing(section,key,value):
+    marker=value.strip().strip(chr(34)).strip(chr(39)).strip().upper()
+    return not marker or marker in YSFD_INITIAL_FIELDS.get((section,key),set())
+
+
 def configuration_aliases(kind):
     if kind in ('bmtd','tgifd','ipsc3d'):
         return [('tlv','rx_port','control','rx_port')] + ([('tlv','inbound_slot','control','inbound_slot')] if kind=='tgifd' else [])
@@ -197,7 +221,8 @@ def migration_text(old, ex, kind, *, discovered=None):
             cfg = current_values()
             if cfg.has_option(sec,key):
                 previous = cfg.get(sec,key,raw=True)
-                if not provisioning_placeholder(previous) and not (kind=='nxdnd' and (sec,key)==('identity','source_id') and nxdn_number(previous)=='12345'):
+                missing = ysfd_initial_missing(sec,key,previous) if kind=='ysfd' and (sec,key)==('fcs','radio_id') else provisioning_placeholder(previous)
+                if not missing and not (kind=='nxdnd' and (sec,key)==('identity','source_id') and nxdn_number(previous)=='12345'):
                     need(previous == value, 'Staged discovery differs from existing setting: '+sec+'.'+key)
                     continue
                 remove_key(sec,key)
@@ -218,6 +243,25 @@ def migration_text(old, ex, kind, *, discovered=None):
             elif sec=='private_node':
                 need(re.fullmatch(r'[1-9][0-9]{0,9}',v) is not None,'Invalid discovered node setting: '+key)
             set_if_missing(sec,key,value)
+
+    if kind=='ysfd':
+        # Apply the same rule to direct migration and staged installation.
+        # Preserve every non-placeholder setting; malformed custom values
+        # are rejected by the installer, not silently replaced with defaults.
+        for sec,key in YSFD_INITIAL_FIELDS:
+            if not excfg.has_option(sec,key): continue
+            value=excfg.get(sec,key,raw=True)
+            cfg=current_values()
+            if not cfg.has_option(sec,key):
+                set_if_missing(sec,key,value)
+                continue
+            old_value=cfg.get(sec,key,raw=True)
+            if ysfd_initial_missing(sec,key,old_value) and old_value!=value:
+                a,z=section_bounds(lines,sec)
+                for i in range(a+1,z):
+                    if not lines[i].lstrip().startswith((';','#')) and lines[i].split('=',1)[0].strip()==key:
+                        lines[i]=f'{key} = {value}'
+                        break
 
     # Conservative allowlist of generic defaults, not a wildcard over example
     # keys. These are established tuning defaults, not station identity, network
@@ -1394,23 +1438,12 @@ def provision_known(text, example, kind, endpoint, station=None, credentials=Non
             old=c.get(sec,key)
             if (sec,key) in endpoint_keys and not fresh and not provisioning_placeholder(old):
                 need(old.strip().strip('"\'')==value,'Existing endpoint differs; retained for review: '+sec+'.'+key)
-            if ((sec,key) in endpoint_keys and fresh) or provisioning_placeholder(old) or (kind=='nxdnd' and (sec,key)==('identity','source_id') and nxdn_number(old)=='12345' and old.strip()!=value):
+            missing = ysfd_initial_missing(sec,key,old) if kind=='ysfd' and (sec,key)==('fcs','radio_id') else provisioning_placeholder(old)
+            if ((sec,key) in endpoint_keys and fresh) or missing or (kind=='nxdnd' and (sec,key)==('identity','source_id') and nxdn_number(old)=='12345' and old.strip()!=value):
                 c.set(sec,key,value); replacements[sec,key]=value
             continue
         if not c.has_section(sec): c.add_section(sec)
         c.set(sec,key,value)
-    # These reflector destination fields are supplied by the resolver at
-    # connection time, not station-registration fields for initial setup.
-    dynamic={'p25d':{'p25.host','p25.talkgroup'}, 'nxdnd':{'nxdn.host','nxdn.talkgroup'},
-             'ysfd':{'ysf.host','ysf.target'}, 'dstard':{'dstar.host','dstar.target'}}.get(kind,set())
-    missing=[]
-    for sec in ex.sections():
-        for key in ex[sec]:
-            field=sec+'.'+key
-            if not c.has_option(sec,key): missing.append(field)
-            elif provisioning_placeholder(c.get(sec,key)) and field not in dynamic:
-                # Empty example fields such as optional protocol options are valid.
-                if c.get(sec,key).strip() or ex.get(sec,key).strip(): missing.append(field)
     lines=text.splitlines(); inserted={}; sec=''
     for i,line in enumerate(lines):
         t=line.strip()
@@ -1428,6 +1461,23 @@ def provision_known(text, example, kind, endpoint, station=None, credentials=Non
         else: lines[match+1:match+1]=entries
     out='\n'.join(lines)+'\n' if inserted or replacements else text
     need(parse(out)==c,'Prefill verification failed')
+    if kind=='ysfd':
+        # Resolve safe initial values before reporting missing station fields.
+        # Repeat migration during installer preflight remains idempotent.
+        out=migration_text(out,example,kind)
+        c=parse(out)
+    # These reflector destination fields are supplied by the resolver at
+    # connection time, not station-registration fields for initial setup.
+    dynamic={'p25d':{'p25.host','p25.talkgroup'}, 'nxdnd':{'nxdn.host','nxdn.talkgroup'},
+             'ysfd':{'ysf.host','ysf.target'}, 'dstard':{'dstar.host','dstar.target'}}.get(kind,set())
+    missing=[]
+    for sec in ex.sections():
+        for key in ex[sec]:
+            field=sec+'.'+key
+            if not c.has_option(sec,key): missing.append(field)
+            elif provisioning_placeholder(c.get(sec,key)) and field not in dynamic:
+                # Empty example fields such as optional protocol options are valid.
+                if c.get(sec,key).strip() or ex.get(sec,key).strip(): missing.append(field)
     return out,sorted(missing)
 
 

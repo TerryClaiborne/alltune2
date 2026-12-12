@@ -62,6 +62,8 @@ sudo ./setup_alltune2.sh
 
 The guide shows each configuration file, what its settings mean, and how to edit it. You only need to configure the networks you use.
 
+**YSF / FCS:** Setup fills the station callsign, registered DMR subscriber ID and USRP endpoint when they are available. New or previously unfilled FCS frequency and grid fields receive editable informational defaults; existing valid settings are preserved. The defaults do not tune a radio or represent your actual location. See [YSF / FCS configuration](docs/configuration.md#8-ysf--fcs--ysfdini) to enter your own frequencies and six-character grid locator.
+
 ## Reflector Hostfiles
 
 Update P25, NXDN, YSF, FCS and D-Star hostfiles:
@@ -156,7 +158,7 @@ Your personal list is stored at `/var/www/html/alltune2/data/favorites.txt`. A n
 | **YSF or FCS room will not connect** | Check the room number and try another room. Some listed rooms may be offline. |
 | **Native backend audio too loud / too quiet** | Adjust the backend's `[native_audio] rx_gain` / `tx_gain`. AGC is enabled by default to reduce talker-to-talker level variation. |
 | **YSF / D-Star / P25 / NXDN audio problem** | Check the native backend INI, USRP ports and audio settings. |
-| **YSF works but setup warns about YSFD** | Review FCS frequencies and locator if you use FCS. Standard YSF does not need those settings. |
+| **YSF works but FCS does not** | Confirm your registered DMR subscriber ID in `[fcs] radio_id`, positive frequencies in Hz and uppercase six-character grid locator in `ysfd/config/ysfd.ini`. Setup fills recognized missing metadata; standard YSF does not use FCS fields. |
 | **Login not working** | Review the auth lines in `config.ini` and use `--set-admin-password`. Do not hand-edit the hash. |
 | **HTTPS certificate warning** | Confirm the browser hostname matches the certificate and that ports 80/443 reach the node rather than the router. |
 | **After an update** | Follow the Update instructions above, including running setup. |
