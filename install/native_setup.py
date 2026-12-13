@@ -124,7 +124,7 @@ def links_idle(root,nodes):
         try:
             cmd('/bin/bash','-c','source "$1"; private_node_idle_verified "$2" "$3"','setup',root/'bin/alltune2-private-link.sh',AST,node)
         except (RuntimeError, subprocess.TimeoutExpired):
-            raise RuntimeError('AllTune2 cannot confirm that the radio connections are idle. Disconnect any active radio connections and try again.') from None
+            raise RuntimeError('AllTune2 cannot confirm that node '+str(node)+' is idle. Disconnect its active links, including the private audio link, and try again.') from None
 
 def no_detached_worker(root):
     deadline=time.monotonic()+15
@@ -208,21 +208,6 @@ def radio_preflight(root,ep,m,legacy=None,*,creating=False,allow_legacy_records=
     else:m.radio_udp_ownership(out,listen,peer,AST)
     return records
 
-def legacy_checkout_seen(root):
-    """A pre-native Git checkout in this installation's local HEAD history."""
-    if not (root/'.git').is_dir() or (root/'.git').is_symlink():return False
-    try:
-        refs=cmd('/usr/bin/git','-C',root,'reflog','--format=%H','-n','64','HEAD').splitlines()
-        for revision in dict.fromkeys(refs[1:]):
-            if not re.fullmatch(r'[0-9a-f]{40,64}',revision):return False
-            names=set(cmd('/usr/bin/git','-C',root,'ls-tree','--name-only',revision,'--','setup_alltune2.sh','api','tgif','bmtd','ipsc3','m17d','p25d','nxdnd','ysfd','dstard').splitlines())
-            if {'setup_alltune2.sh','api'}<=names and not names-{'setup_alltune2.sh','api'}:
-                cmd('/usr/bin/git','-C',root,'merge-base','--is-ancestor',revision,'HEAD')
-                return True
-    except (RuntimeError,OSError,subprocess.TimeoutExpired):pass
-    return False
-
-
 def legacy_processes_clear(root,*,proc=Path('/proc'),runtime=Path('/run')):
     # HBLink/STFU-era sessions are outside the modern native process inventory.
     # Do not stop them blindly or infer inactivity from old marker timestamps.
@@ -251,8 +236,8 @@ def legacy_processes_clear(root,*,proc=Path('/proc'),runtime=Path('/run')):
 
 def select_legacy_handoff(root,ep,m,options,states,report):
     """Native setups do not depend on DVSwitch's installed/service state.
-    A legacy migration is a distinct operation, authorized only for an
-    occupied, verified old audio endpoint. All radio checks are repeated.
+    Migrate an occupied, verified legacy audio endpoint automatically.
+    All radio checks are repeated before changing any services.
     """
     creating=ep['action']=='propose-new'
     try:
@@ -262,38 +247,18 @@ def select_legacy_handoff(root,ep,m,options,states,report):
     else:
         if options.retire_legacy:report('No legacy audio handoff needed; existing bridge services left unchanged.')
         return False,None,stale
-    # Do not inspect, stop or disable unrelated legacy services on the normal
-    # native path. An occupied port never grants permission to take it over.
-    authorized=options.retire_legacy
-    if not authorized and (root/'config.ini').is_file() and not any(exists(root/m.BACKENDS[k]) for k in KINDS):
-        m.protected_file(root/'config.ini')
-        previous=m.flat_values((root/'config.ini').read_text())
-        matching=(previous.get('MYNODE')==ep['main'] and previous.get('DVSWITCH_NODE')==ep['private'])
-        present={k for k in OLD if exists(root/m.BACKENDS[k])}
-        if matching and not present and legacy_checkout_seen(root):
-            authorized=True
-        elif matching and present==set(OLD):
-            for k in present:m.protected_file(root/m.BACKENDS[k])
-            authorized=True
-        elif matching and present in ({'tgifd'},{'bmtd','tgifd'}):
-            # Historical releases had TGIF alone, then BM and TGIF.
-            # Require their actual legacy TLV layout and matching node IDs,
-            # not simply a missing file or an arbitrary occupied UDP port.
-            authorized=True
-            for k in sorted(present):
-                p=root/m.BACKENDS[k];m.protected_file(p);c=m.parse(p.read_text())
-                def value(section,key):return c.get(section,key,fallback='').strip().strip(chr(34)).strip(chr(39))
-                authorized=authorized and not c.has_section('native_audio') and c.has_section('tlv') and value('tlv','rx_port').isdigit() and 1<=int(value('tlv','rx_port'))<=65535 and value('tlv','tx_host')=='127.0.0.1' and value('private_node','mynode')==ep['main'] and value('private_node','private_node')==ep['private']
-        if authorized:report('Existing legacy AllTune2 endpoint selected for verified migration.')
-    need(authorized and len(ep['local_nodes'])==2,
-         'AllTune2 audio port is in use. Disconnect active radio connections and check the existing audio setup before retrying.')
+    # A matching legacy endpoint is migrated by the existing protected
+    # transaction. An occupied socket alone does not establish ownership.
+    need(len(ep['local_nodes'])==2,
+         'AllTune2 audio port '+str(ep['backend_listen'])+' is in use; automatic legacy migration requires exactly two local nodes.')
     observed={u:observe(u) for u in LEGACY}
     need(all(v['active'] in ('active','inactive') and v['enabled'] in ('enabled','disabled','absent') for v in observed.values()),
          'Legacy audio service state requires review; no services changed.')
     legacy=observed['analog_bridge.service']
-    need(legacy['active']=='active','AllTune2 audio port is occupied by an unverified process; no services changed.')
+    need(legacy['active']=='active','AllTune2 audio port '+str(ep['backend_listen'])+' is occupied by an unverified process; no services changed.')
     stale=radio_preflight(root,ep,m,legacy,allow_legacy_records=True) or {}
     states.update(observed)
+    report('Verified existing DVSwitch audio endpoint selected for migration.')
     return True,legacy,stale
 
 
@@ -1035,6 +1000,7 @@ def setup(m,host,options):
             for u in UNITS:
                 if states[u]['load']=='loaded':set_active(u,'inactive')
             if retire:
+                print('Existing DVSwitch audio detected. Switching to AllTune2 native audio; DVSwitch configuration files are retained.',flush=True)
                 for u in LEGACY:
                     if states[u]['load']=='loaded':
                         set_active(u,'inactive')
@@ -1105,7 +1071,7 @@ def setup(m,host,options):
     except OSError:pass
     print('AllTune2 installation completed successfully.',flush=True)
     print('Dashboard: '+dashboard_url(),flush=True)
-    print('To set your administrator password:')
+    print('To enable optional dashboard login and set your administrator password:')
     print('sudo /var/www/html/alltune2/setup_alltune2.sh --set-admin-password')
     if fcs_id_missing:
         print('WARNING: FCS requires your registered DMR subscriber ID in ysfd/config/ysfd.ini; standard YSF does not require it.',flush=True)
