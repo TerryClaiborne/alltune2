@@ -529,7 +529,6 @@ RELEASE_PAYLOAD = frozenset({
     'install/apache/alltune2-security.conf',
     'install/native_setup.py',
     'install/sudoers/alltune2-native-reflectors',
-    'install/systemd/alltune2-reflector@.service',
     'ipsc3/alltune2-ipsc3d-helper.sh',
     'ipsc3/bin/ipsc3d-amd64',
     'ipsc3/bin/ipsc3d-arm64',
@@ -690,7 +689,7 @@ def apache_worker_pids(run=subprocess.run, proc_root=Path('/proc')):
     for pid in pids:
         try:
             raw=(proc_root/pid/'stat').read_text()
-        except FileNotFoundError:
+        except (FileNotFoundError,ProcessLookupError):
             continue # process exited between pgrep and procfs observation
         fields=raw.rsplit(')',1)
         need(len(fields)==2 and fields[0]==pid+' (apache2' and bool(fields[1].split()), 'Apache process identity changed')
@@ -998,15 +997,24 @@ def upgrade_runtime_authority(root):
     finally:os.close(fd)
 
 
-def radio_markers_clear(roots, runtime, *, legacy_local=(), upgrade_runtime=False):
+def radio_markers_clear(roots, runtime, *, legacy_local=(), upgrade_runtime=False, stale_global=()):
     # Installer-only exemption for exact, independently verified obsolete
     # local records. Global and all other recovery markers remain strict.
     legacy_local=set(legacy_local)
     roots=tuple(roots)
     if legacy_local:
-        need(len(roots)==1 and legacy_local=={roots[0]/'run'/name for name in
-             ('alltune2-bmtd.state','alltune2-bmtd.pid','alltune2-bmtd-live.ini')},
-             'Invalid legacy marker exemption')
+        # Only the installer may pass this independently verified set. The
+        # complete BMTD historical trio remains a unit; obsolete root-owned
+        # TGIF/IPSC3 local observations and PID hints may also be retained in
+        # the protected original tree. Global /run recovery state is NEVER
+        # exempted. Ordinary radio callers pass no exemptions.
+        need(len(roots)==1 and all(p.parent==roots[0]/'run' for p in legacy_local),
+             'Invalid legacy marker exemption directory')
+        names={p.name for p in legacy_local}
+        known=set(RADIO_MARKERS)|{'alltune2-m17d.state','alltune2-legacy-route.json',
+                                  'alltune2-hblink-audio.state','alltune2-hblink-audio.pid',
+                                  'alltune2-tgif-hblink.state','alltune2-tgif-hblink.pid'}
+        need(not names.difference(known),'Invalid legacy marker exemption')
     for root in roots:
         directory=root/'run'
         if upgrade_runtime:upgrade_runtime_dir(directory)
@@ -1015,7 +1023,7 @@ def radio_markers_clear(roots, runtime, *, legacy_local=(), upgrade_runtime=Fals
             need(not os.path.lexists(directory/name) or directory/name in legacy_local,'Unresolved native marker: '+name)
         # M17 intentionally retains an inactive display record after disconnect.
         p=directory/'alltune2-m17d.state'
-        if os.path.lexists(p):
+        if os.path.lexists(p) and p not in legacy_local:
             if upgrade_runtime:raw=upgrade_runtime_bytes(p)
             else:
                 protected_file(p); need(p.stat().st_size<=2048,'Invalid M17 observation');raw=p.read_bytes()
@@ -1023,15 +1031,20 @@ def radio_markers_clear(roots, runtime, *, legacy_local=(), upgrade_runtime=Fals
             values={k:v for k,s,v in rows if s}
             need(len(rows)==len(values) and set(values)=={'active','target','host','port','module'} and values['active']=='false' and all(values[k]=='' for k in ('host','port','module')),'M17 observation not idle')
         p=directory/'alltune2-legacy-route.json'
-        if os.path.lexists(p):
+        if os.path.lexists(p) and p not in legacy_local:
             if upgrade_runtime:raw=upgrade_runtime_bytes(p,web_owned=True)
             else:
                 protected_file(p); need(p.stat().st_size<=2048,'Invalid pre-upgrade route record');raw=p.read_bytes()
             r=json.loads(raw)
             need(isinstance(r,dict) and set(r)=={'phase','mode','target','grace_until'} and r['phase']=='idle' and r['mode']==r['target']=='' and type(r['grace_until']) in (int,float) and r['grace_until']==0,'Unresolved pre-upgrade route record')
     protected_dir(runtime)
+    stale_global=set(stale_global)
+    global_names=set(RADIO_MARKERS)|{'alltune2-bm-receive.state','alltune2-bm-receive.pid'}
+    need(all(p.parent==runtime and p.name in global_names for p in stale_global),
+         'Invalid global recovery exemption')
     for name in (*RADIO_MARKERS,'alltune2-m17-recovery.sha256','alltune2-m17-retune-handoff','alltune2-m17-link-ready'):
-        need(not os.path.lexists(runtime/name),'Unresolved global radio marker: '+name)
+        need(not os.path.lexists(runtime/name) or runtime/name in stale_global,
+             'Unresolved global radio marker: '+name)
     return True
 
 
@@ -1054,19 +1067,41 @@ def radio_udp_ownership(output, listen, peer, ast, proc_root=Path('/proc')):
     return True
 
 
-def radio_native_absent(run=subprocess.run, proc_root=Path('/proc')):
-    # pgrep detects known comm names; executable scan also detects renamed comm.
-    r=radio_command(run,['/usr/bin/pgrep','-x','('+'|'.join(RADIO_NAMES)+')'],absent=True)
-    need(r.returncode==1 and not r.stdout.strip(),'Native backend process present or inventory uncertain')
+def radio_native_absent(run=subprocess.run, proc_root=Path('/proc'), *, roots=(Path('/var/www/html/alltune2'),)):
+    """Reject only the native executables owned by these exact application trees.
+
+    The old pgrep/filename rule rejected an independent executable anywhere
+    on the host with the same basename. An unrelated executable is not AllTune2
+    ownership and must be left alone. Audio endpoints are checked separately
+    in radio_udp_ownership; absence here is not standalone radio-idle proof.
+
+    A replaced/deleted AllTune2 binary may still be executing. Linux exposes
+    its original path with ' (deleted)' in /proc/<pid>/exe; include that identity.
+    A process whose root identity cannot be inspected is a hard stop, not
+    permission to declare the system idle.
+    """
+    roots=tuple(Path(x).absolute() for x in roots)
+    need(bool(roots) and all(str(p).startswith('/') and '..' not in p.parts for p in roots),
+         'Invalid native process inventory roots')
+    expected=set()
+    for root in roots:
+        expected.update(str(root / backend / 'bin' / name) for backend,names in (
+            ('bmtd', ('bmtd','bmtdamd')),
+            ('tgif', ('tgifd','tgifdamd')),
+            ('ipsc3', ('ipsc3d-arm64','ipsc3d-amd64')),
+            ('m17d', ('m17d-arm64','m17amd64')),
+            *((kind,(kind+'-arm64',kind+'-amd64')) for kind in ('p25d','nxdnd','ysfd','dstard'))) for name in names)
     for p in proc_root.iterdir():
         if not p.name.isdecimal():continue
-        try: executable=os.readlink(p/'exe').removesuffix(' (deleted)')
+        try: executable=os.readlink(p/'exe')
         except (FileNotFoundError,ProcessLookupError):continue
         except PermissionError:
-            try: need(p.stat().st_uid!=0,'Root process inventory unavailable')
-            except FileNotFoundError:pass
+            try:need(p.stat().st_uid!=0,'Root process inventory unavailable')
+            except (FileNotFoundError,ProcessLookupError):pass
             continue
-        need(Path(executable).name not in RADIO_NAMES,'Native backend executable present')
+        if executable.endswith(' (deleted)'): executable=executable[:-10]
+        need(executable not in expected,'AllTune2 native backend executable still running')
+    # Transient M17 unit is managed independently of the four reflector units.
     r=radio_command(run,['/usr/bin/systemctl','list-units','--all','--full','--plain','--no-legend','alltune2-m17d.service'])
     lines=[line.split() for line in r.stdout.splitlines() if line.strip()]
     need(not lines or (len(lines)==1 and len(lines[0])>=4 and lines[0][:3]==['alltune2-m17d.service','loaded','inactive']),'M17 transient service not verified inactive')
@@ -1094,7 +1129,7 @@ def radio_idle_observation(roots, helper, rpt, main, private, listen, peer, *, r
         for node in (main,private):invoke('private_node_idle_verified',ast,node)
     def snapshot():
         radio_markers_clear(roots,runtime)
-        radio_native_absent(run,proc_root)
+        radio_native_absent(run,proc_root,roots=roots)
         out=radio_command(run,['/usr/bin/ss','-H','-u','-a','-n','-p']).stdout
         radio_udp_ownership(out,listen,peer,ast,proc_root)
     nodes(); snapshot(); nodes(); snapshot()

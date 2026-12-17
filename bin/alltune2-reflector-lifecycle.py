@@ -246,9 +246,61 @@ def config_for(tg):
     finally: erase(path)
     return b.getvalue(),mode
 
-def processes_absent(name=None):
+def managed_processes(name=None):
+    # Use the same exact-path inventory as the first four native backends.
+    # A deleted managed executable remains an owner until its process exits.
     name=NAME if name is None else name
-    return all(cmd('/usr/bin/pgrep','-x',f'{name}-{arch}',check=False).returncode==1 for arch in ('arm64','amd64'))
+    require(name in MODES,'Unsupported native reflector backend')
+    helper_path=BASE/'bin/alltune2-dmr-process.py'
+    require(trusted_file(helper_path),'Untrusted native process inventory helper')
+    spec=importlib.util.spec_from_file_location('reflector_process_inventory',helper_path)
+    mod=importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+    paths={os.path.realpath(BASE/name/'bin'/f'{name}-{arch}') for arch in ('arm64','amd64')}
+    return sorted(pid for pid,path in mod.process_paths() if path in paths)
+
+
+def processes_absent(name=None):
+    return not managed_processes(name)
+
+
+# The bootstrap cannot exec the native process before the parent durably
+# records its PID/start ticks. A dead parent closes the gate without granting
+# permission. No inherited web/lifecycle descriptor reaches the native child.
+LAUNCH_GATE = '''import os, sys
+fd = int(sys.argv[1])
+try:
+    release = os.read(fd, 1)
+finally:
+    os.close(fd)
+if release != b"1":
+    sys.exit(125)
+os.execv(sys.argv[2], sys.argv[2:])
+'''
+
+
+def launch_recorded(argv, output, commit_identity):
+    reader, writer=os.pipe2(os.O_CLOEXEC)
+    child=None
+    try:
+        child=subprocess.Popen(['/usr/bin/python3','-I','-B','-c',LAUNCH_GATE,str(reader),*argv],
+                               stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.STDOUT,
+                               close_fds=True,pass_fds=(reader,),start_new_session=True)
+        os.close(reader); reader=None
+        commit_identity(child.pid,ticks(child.pid))
+        require(os.write(writer,b'1')==1,'Native launch gate not released')
+        return child
+    except BaseException:
+        # Close the gate first; if commit was interrupted the bootstrap exits
+        # without exec. If interrupted after release, the identity is durable.
+        os.close(writer); writer=None
+        if child is not None:
+            try: child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill(); child.wait(timeout=5)
+        raise
+    finally:
+        if reader is not None: os.close(reader)
+        if writer is not None: os.close(writer)
 
 def peer_absent():
     for peer in MODES:
@@ -338,6 +390,17 @@ class Controller:
         now=time.monotonic()
         if value!=self.last_status_value or now-self.last_status_write>=1:
             atomic(STATUS,json.dumps(dict(value,updated=time.time()))+'\n',0o644); self.last_status_value=value; self.last_status_write=now
+    def retire_current(self, require_success=False):
+        if self.p is None: return
+        if self.p.poll() is None:
+            self.p.terminate()
+            try: self.p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                if require_success: raise
+                self.p.kill(); self.p.wait(timeout=5)
+        if require_success: require(self.p.returncode==0,f'{LABEL} old target stop failed')
+        self.p=None
+
     def recover(self, reason=''):
         erase(OBS); erase(AUDIO_OBS); self.rx=self.tx=False
         self.status('stopping','VERIFYING IDLE AUDIO PATH')
@@ -346,12 +409,7 @@ class Controller:
                 j=validate_journal(self.j)
                 peer_absent()
                 if j['boot']==boot_id():
-                    if self.p is not None:
-                        if self.p.poll() is None:
-                            self.p.terminate()
-                            try: self.p.wait(timeout=5)
-                            except subprocess.TimeoutExpired: self.p.kill(); self.p.wait(timeout=5)
-                        self.p=None
+                    self.retire_current()
                     kill_recorded(j)
                     require(processes_absent(),'Unrecorded native process or process inventory failure; recovery withheld')
                     if j['link_attempted']: require(helper('private_link_retire_pair',AST,j['main'],j['private']).returncode==0,'Private link retirement unverified')
@@ -394,8 +452,9 @@ class Controller:
             self.rx_source='UNKNOWN';self.tx_source=val(c,'identity','callsign');self.event_starts={}
         with LOG.open('xb') as f:
             os.fchmod(f.fileno(),0o644)
-            self.p=subprocess.Popen([str(BACKEND),'--config',str(EFFECTIVE)],stdout=f,stderr=subprocess.STDOUT)
-        j.update(pid=self.p.pid,ticks=ticks(self.p.pid),target=tg); record(j)
+            def commit_identity(pid,start_ticks):
+                j.update(pid=pid,ticks=start_ticks,target=tg); record(j)
+            self.p=launch_recorded([str(BACKEND),'--config',str(EFFECTIVE)],f,commit_identity)
         def ready():
             require(self.p.poll() is None,backend_detail())
             lines=LOG.read_text(errors='replace').splitlines()
@@ -425,8 +484,8 @@ class Controller:
             require(number(val(candidate,'native_audio','usrp_listen_port'),65535)==self.j['listen'] and number(val(candidate,'native_audio','usrp_send_port'),65535)==self.j['peer'],'USRP ports changed; disconnect before changing audio endpoints')
             erase(OBS); self.status('starting',f'RETUNING {LABEL} TO {tg}')
             try:
-                self.p.terminate(); self.p.wait(timeout=5); require(self.p.returncode==0,f'{LABEL} old target stop failed')
-                self.p=None; require(not owners(self.j['listen']),f'Previous {LABEL} USRP port not released')
+                self.retire_current(require_success=True)
+                require(processes_absent() and not owners(self.j['listen']),f'Previous {LABEL} process or USRP port not released')
                 self.j.update(pid=0,ticks=''); record(self.j)
                 self.launch(settings,mode,tg)
             except Exception as e: self.recover(str(e)); raise RuntimeError(self.message)
@@ -520,6 +579,273 @@ class Controller:
             else: require(self.phase=='idle','Lifecycle transition in progress')
         else: raise RuntimeError(f'Unsupported {LABEL} control action')
         return {'ok':True,'message':self.message}
+
+class RecordedProcess:
+    """Read-only process handle for a child launched by an earlier request.
+
+    Never signal using a bare PID. Retirement must go through kill_recorded.
+    An exit code is not available to a non-parent; do not fabricate one.
+    """
+    def __init__(self,j): self.j=dict(j); self.pid=j['pid']
+    def poll(self):
+        if self.j['boot']!=boot_id(): return 1
+        try:
+            p=Path(f'/proc/{self.pid}')
+            fields=(p/'stat').read_text().rsplit(')',1)[1].split()
+            if fields[0] in ('Z','X','x') or fields[19]!=self.j['ticks']: return 1
+            if os.readlink(p/'exe')!=os.path.realpath(BACKEND): return 1
+            argv=(p/'cmdline').read_bytes().split(b'\0')
+            if argv[:3]!=[os.fsencode(BACKEND),b'--config',os.fsencode(EFFECTIVE)]: return 1
+            return None
+        except (FileNotFoundError,ProcessLookupError): return 1
+
+
+def present(path):
+    try: path.lstat(); return True
+    except FileNotFoundError: return False
+
+
+def read_observation():
+    require(trusted_file(OBS) and OBS.stat().st_size<=4096,'Untrusted native session observation')
+    values={}
+    for line in OBS.read_text().splitlines():
+        key,sep,value=line.partition('=')
+        require(sep and key not in values,'Invalid native session observation')
+        values[key]=value
+    require(set(values)=={'format','active','target','pid','start_ticks','mode'}|({'wire_target'} if NAME in ('ysfd','dstard') else set()),'Invalid native session observation fields')
+    return values
+
+
+
+# R9: No monitor, watcher, or persisted PTT state.  Accept current activity
+# only from the exact, uninterrupted stdout file of a validated live backend.
+# A replaced/copied/truncated/incomplete log cannot prove an END event and
+# therefore never authorizes a positive keyed indication.  This observation
+# is not an Asterisk watchdog or an RF/keying safety interlock.
+ACTIVITY_LOG_LIMIT = 1024 * 1024
+ACTIVITY_OPEN_LIMIT_SECONDS = 180
+
+
+def activity_from_log(pid, log_path, ready_label):
+    """Return (RX, TX, verified) from a bounded, process-attached event stream.
+
+    This function MUST only be called after RecordedProcess.poll(), current
+    journal identity, UDP port ownership and Asterisk pair have been verified.
+    The process stdout FD and filesystem pathname must name the SAME inode.
+    The session's one-time READY marker must remain present; copytruncate,
+    rename and log replacement fail closed rather than reuse partial events.
+    """
+    try:
+        st = log_path.lstat()
+        if not (trusted_file(log_path) and st.st_size <= ACTIVITY_LOG_LIMIT and st.st_size > 0):
+            return False, False, False
+        out = os.stat(f'/proc/{pid}/fd/1')
+        if not os.path.samestat(st, out):
+            return False, False, False
+        fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            original = os.fstat(fd)
+            if not os.path.samestat(st, original) or original.st_size != st.st_size:
+                return False, False, False
+            # Snapshot the entire current session, never a tail lacking BEGIN.
+            with os.fdopen(fd, 'rb') as f:
+                fd = None
+                contents = f.read(ACTIVITY_LOG_LIMIT + 1)
+                after = os.fstat(f.fileno())
+            if not (len(contents) == st.st_size and len(contents) <= ACTIVITY_LOG_LIMIT
+                    and contents.endswith(b'\n') and original.st_size == after.st_size
+                    and os.path.samestat(original, log_path.lstat())
+                    and os.path.samestat(original, os.stat(f'/proc/{pid}/fd/1'))):
+                return False, False, False
+        finally:
+            if fd is not None:
+                os.close(fd)
+        rx = tx = False
+        ready = False
+        for line in contents.splitlines():
+            if line == ready_label.encode('ascii'):
+                if ready: return False, False, False
+                ready = True
+            if line in (b'RX_START', b'RX_END', b'TX_START', b'TX_END'):
+                if not ready: return False, False, False
+                direction, action = line.decode('ascii').split('_')
+                if direction == 'RX':
+                    if rx == (action == 'START'): return False, False, False
+                    rx = action == 'START'
+                else:
+                    if tx == (action == 'START'): return False, False, False
+                    tx = action == 'START'
+            elif line.startswith((b'RX_', b'TX_')) and not line.startswith((
+                    b'RX_SOURCE ', b'RX_MODE ', b'RX_TIMING ', b'TX_MODE ',
+                    b'TX_QUEUE_OVERFLOW', b'TX_DEADLINE_MISSED')):
+                # Do not mistake a damaged/truncated event token for silence.
+                return False, False, False
+        if not ready: return False, False, False
+        # Without timestamped per-frame evidence, a long-open START is only
+        # the last observed transition, NOT proof of current live PTT.  The
+        # filesystem log was last modified while the session existed, and
+        # very old open starts must be explicitly reported as unavailable.
+        if (rx or tx) and (time.time() - st.st_mtime > ACTIVITY_OPEN_LIMIT_SECONDS
+                           or st.st_mtime > time.time() + 1):
+            return False, False, False
+        return rx, tx, True
+    except (OSError, ValueError, UnicodeError):
+        return False, False, False
+
+
+class RequestController(Controller):
+    """Bounded command handler. No idle worker and no maintenance thread.
+
+    Reconstruct from authoritative journal + committed observation on each
+    request. A partial launch or lost route remains recovery-pending; only
+    explicit stop/recovery can retire it. Never run startup() on a request.
+    """
+    def status(self,phase,message):
+        # Observations are durable under the existing protected run directory,
+        # not a systemd RuntimeDirectory heartbeat. PHP integration follows.
+        self.phase=phase; self.message=message
+        pid=self.p.pid if phase=='active' and self.p is not None and self.p.poll() is None else 0
+        value={'phase':phase,'message':message,'target':str(self.target) if self.target else '',
+               'mode':self.mode,'rx':False,'tx':False,'pid':pid,'boot':boot_id(),
+               'start_ticks':self.j['ticks'] if pid and self.j else '', 'updated':time.time()}
+        atomic(RUN/f'{NAME}-status.json',json.dumps(value)+'\n',0o644)
+
+    def restore(self):
+        # Inventory of an unused backend must not require its configuration,
+        # hostfiles, Asterisk peer, or any controller socket.
+        self.running=bool(managed_processes())
+        artifacts=(OBS,EFFECTIVE,AUDIO_OBS)
+        if not present(JOURNAL):
+            if self.running or any(present(p) for p in artifacts):
+                self.phase='recovery'; self.message=f'Unrecorded {LABEL} ownership; manual recovery required'
+            return
+        self.phase='recovery'; self.message=f'Prior {LABEL} recovery pending'
+        try:
+            require(trusted_file(JOURNAL) and JOURNAL.stat().st_size<=4096,'Untrusted recovery journal')
+            self.j=validate_journal(json.loads(JOURNAL.read_text()))
+            j=self.j
+            if j['boot']!=boot_id() or not j['pid'] or not j['link_attempted'] or not present(OBS): return
+            target=safe_target(str(j['target']))
+            require(target==j['target'],'Noncanonical recorded target')
+            o=read_observation()
+            require(o['format']=='alltune2-observation-v1' and o['active']=='true' and o['target']==str(target) and o['pid']==str(j['pid']) and o['start_ticks']==j['ticks'],'Committed observation does not match recovery journal')
+            require(trusted_file(EFFECTIVE),'Untrusted effective configuration')
+            c=ini(EFFECTIVE)
+            section={'p25d':'p25','nxdnd':'nxdn','ysfd':'ysf','dstard':'dstar'}[NAME]
+            mode=val(c,section,'mode' if NAME in ('p25d','nxdnd') else 'protocol')
+            require(mode==o['mode'],'Committed observation mode mismatch')
+            if NAME in ('ysfd','dstard'):
+                require(o['wire_target']==val(c,section,'target') and trusted_file(AUDIO_OBS),'Committed wire target or audio observation mismatch')
+            else: require(val(c,section,'talkgroup')==str(target),'Committed talkgroup mismatch')
+            process=RecordedProcess(j)
+            require(managed_processes()==[j['pid']] and process.poll() is None,'Recorded native process not verified')
+            require(owned(j['listen'],BACKEND.name,j['pid']) and owned(j['peer'],'asterisk') and pair(j),'Private link or USRP ownership lost')
+            self.p=process; self.target=target; self.mode=mode; self.phase='active'
+            self.message=f'CONNECTED: {"D-STAR" if NAME=="dstard" else LABEL} TARGET {target}'
+        except Exception as e:
+            self.message=f'{LABEL} recovery pending: {str(e)[:350]}'
+
+    def retire_current(self,require_success=False):
+        if isinstance(self.p,RecordedProcess):
+            # Non-parent cannot waitpid or know the original exit code. The
+            # pinned TERM + verified disappearance and port check are the
+            # authority; never report a fabricated successful exit code.
+            kill_recorded(self.j)
+            require(processes_absent(),'Recorded native process retirement not verified')
+            self.p=None
+        else: super().retire_current(require_success)
+
+    def inspect(self):
+        """Read-only, current request's verified state (never a saved heartbeat).
+
+        No file, socket, Asterisk link, process or generation is changed here.
+        A failed route/process check produces recovery, never apparent idle.
+        A verified backend stdout event stream can show current *reported*
+        keying.  Unverified activity is UNKNOWN, never an asserted unkey.
+        """
+        self.restore()
+        active=self.phase=='active' and self.p is not None and self.j is not None
+        rx=tx=verified=False
+        if active and isinstance(self.p, RecordedProcess):
+            rx,tx,verified=activity_from_log(self.j['pid'],LOG,f'{LABEL}_READY')
+        return {'phase':self.phase,'message':self.message,
+                'target':str(self.target) if active else '',
+                'mode':self.mode if active else '',
+                'pid':self.j['pid'] if active else 0,
+                'start_ticks':self.j['ticks'] if active else '',
+                'rx':rx,'tx':tx,'activity_verified':verified if active else True,
+                'updated':time.time()}
+
+    def command(self,r):
+        if r.get('action')=='inventory':
+            require(set(r)=={'action'},'Invalid inventory request')
+            self.restore()
+            # Keep the established API contract, including a real running
+            # process in recovery; never advertise unrecorded ownership as idle.
+            if self.j is None and self.phase=='recovery':
+                return {'ok':False,'message':self.message}
+            return {'ok':True,'active':self.phase=='active','%s_running'%NAME:self.running,
+                    'recovery_pending':self.phase=='recovery','target':str(self.target) if self.target else '', 'message':self.message}
+        if r.get('action')=='preflight': return super().command(r)
+        self.restore()
+        if r.get('action')=='stop' and self.phase=='idle':
+            require(set(r)=={'action'},'Invalid stop request')
+            return {'ok':True,'message':self.message}
+        return super().command(r)
+
+
+def legacy_controller_clear():
+    # Prevent two independent radio owners while preserving the original
+    # controller lock inode. Never remove or modify the old coordination file.
+    old_lock=RUN/f'{NAME}-controller.lock'; fd=None
+    try:
+        if present(old_lock):
+            fd=os.open(old_lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+            require(protected_coord_file(os.fstat(fd),0o600) and os.path.samestat(old_lock.lstat(),os.fstat(fd)),'Untrusted legacy controller lock')
+            try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError as e: raise RuntimeError('Legacy reflector controller still running; migration required') from e
+    finally:
+        if fd is not None: os.close(fd)
+
+
+def dispatch_request(kind,r,authority_fd):
+    os.umask(0o077)
+    configure(kind)
+    require(os.geteuid()==0 and authorized_request(os.getpid(),os.geteuid()),'Shared lifecycle authority not verified')
+    validate_authority_fd(authority_fd)
+    require(all(trusted_dir(p) for p in (BASE,RUN,LOG.parent,BASE/'bin')) and trusted_file(HELPER),'Untrusted native directories or link helper')
+    legacy_controller_clear()
+    if r.get('action') in ('connect','preflight'):
+        require(all(trusted_dir(p) for p in (BASE/NAME,BASE/NAME/'bin',BASE/NAME/'config')) and trusted_file(BACKEND) and trusted_file(CONFIG),'Untrusted or unconfigured native backend')
+    return RequestController().command(r)
+
+
+def dispatch_snapshot(authority_fd):
+    """One read-only full status on the existing exclusive PHP lifecycle lock.
+
+    No unit, socket or worker is started. An alarm bounds route verification
+    so dashboard polling cannot indefinitely delay real connect/stop actions.
+    """
+    os.umask(0o077)
+    configure('p25d')
+    require(os.geteuid()==0 and authorized_request(os.getpid(),os.geteuid()),'Shared lifecycle authority not verified')
+    validate_authority_fd(authority_fd)
+    require(all(trusted_dir(p) for p in (BASE,RUN,BASE/'logs',BASE/'bin')) and trusted_file(HELPER),'Untrusted native observation directories or helper')
+    def expired(signum,frame):
+        raise TimeoutError('Read-only reflector snapshot exceeded observation budget')
+    former=signal.signal(signal.SIGALRM,expired)
+    signal.setitimer(signal.ITIMER_REAL,2.0)
+    try:
+        statuses={}
+        for name,key in (('p25d','p25'),('nxdnd','nxdn'),('ysfd','ysf'),('dstard','dstar')):
+            configure(name)
+            legacy_controller_clear()
+            statuses[key]=RequestController().inspect()
+        return {'ok':True,'boot':boot_id(),'statuses':statuses}
+    finally:
+        signal.setitimer(signal.ITIMER_REAL,0)
+        signal.signal(signal.SIGALRM,former)
+
 
 def lock_owner_pids(rows, device, inode):
     owners=set()

@@ -2510,11 +2510,13 @@ if ($action === 'disconnect_all') {
         pause_seconds(0.5);
     }
 
-    shell_run('sudo /usr/bin/systemctl restart asterisk.service');
-    pause_seconds(2.0);
-
-    clear_allstar_tracking();
-    clear_runtime_targets();
+    // Never restart Asterisk to implement Disconnect All: that would also
+    // interrupt unrelated AllStar and EchoLink sessions. Use the existing
+    // verified native-owner and tracked-link cleanup authority instead.
+    if (!$hasRealMyNode) {
+        respond(session_payload('ERROR: MYNODE NOT CONFIGURED; DISCONNECT ALL REFUSED', ['ok' => false]), 503);
+    }
+    disconnect_all_managed_links($myNode, $hasRealDvSwitchNode ? $dvSwitchNode : '');
 
     $_SESSION['last_status'] = 'IDLE - NO CONNECTIONS';
     respond(session_payload($_SESSION['last_status']));

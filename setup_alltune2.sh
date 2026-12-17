@@ -15,7 +15,7 @@ lock_maintenance(){
     (set -o noclobber; : > "$lock") 2>/dev/null || :
   fi
   [[ -f "$lock" && ! -L "$lock" ]] || fail 'Unsafe maintenance lock.'
-  identity=$(stat -c '%d:%i:%u:%h:%a' -- "$lock") || fail 'Cannot inspect maintenance lock.'
+  identity=$(stat -c '%d:%i:%u:%h:%a' -- "$lock" 2>/dev/null) || fail 'Cannot inspect maintenance lock.'
   IFS=: read -r dev inode owner links mode <<< "$identity"
   [[ $owner == 0 && $links == 1 && $mode =~ ^[0-7]+$ ]] && (( (8#$mode & 8#22) == 0 )) || fail 'Unsafe maintenance lock.'
   exec 7<>"$lock"
@@ -23,21 +23,39 @@ lock_maintenance(){
   flock -n 7 || fail 'Another AllTune2 installation or maintenance task is running. Try again when it finishes.'
 }
 help_text(){ cat <<'HELP'
-Usage: sudo /var/www/html/alltune2/setup_alltune2.sh
-  --create-private NODE BACKEND_PORT ASTERISK_PORT  Explicit private node selection for nonstandard/ambiguous ASL3 topologies.
-  --retire-legacy                                 Authorize a fresh installation to take over the verified legacy digital audio endpoint; stop/disable the four old bridge services.
-  --host-mirror HTTPS_BASE                         Use an operator-authorized host-list distribution source.
-  --uninstall                                      Remove AllTune2 with protected recovery (confirmation required).
-  --set-admin-password                             Set or change the dashboard login.
-  --disable-auth                                   Disable login, retaining its hash.
-  --update-hostfiles [--mirror HTTPS_BASE]          Refresh host lists immediately.
-  --enable-host-updates [HTTPS_BASE]                Enable daily refresh.
-  --disable-host-updates                            Disable daily refresh; retain cached data.
-  --plan-native-asterisk [OPTIONS]                  Read-only local endpoint discovery.
-  --stage-native-configs PRIVATE_DIRECTORY          Stage private configuration without activating it.
-  --plan-native-configs [PRIVATE_DIRECTORY]         Read-only configuration plan.
-  --check-native-payload                           Check release inventory and both CPU architectures.
-Set ALLTUNE2_SKIP_APT=1 to use preinstalled dependencies. INSTALLER_MODE=verbose shows package manager output.
+AllTune2 setup — first install, repair, or setup after a Git pull:
+  sudo /var/www/html/alltune2/setup_alltune2.sh
+
+Traditional update:
+  cd /var/www/html/alltune2
+  sudo git pull origin main
+  sudo ./setup_alltune2.sh
+
+Optional protected Git update (do not run git pull first):
+  sudo /var/www/html/alltune2/setup_alltune2.sh --update
+
+Before running setup, disconnect active AllTune2 digital connections.
+Setup uses your existing ASL3 private audio endpoint; it does not change
+Asterisk configuration or restart Asterisk.
+
+Common options:
+  --help                       Show this help.
+  --update                     Fetch and apply a protected Git update.
+  --set-admin-password         Set or change your dashboard password.
+  --disable-auth               Disable dashboard login.
+  --update-hostfiles           Refresh reflector lists now.
+  --enable-host-updates        Turn on automatic host-list refresh.
+  --disable-host-updates       Turn off automatic refresh; retain the lists.
+  --uninstall                  Uninstall AllTune2 with protected recovery.
+
+Advanced diagnostics (not needed for normal install/update):
+  --plan-native-asterisk        Check your existing ASL3 audio endpoint (read only).
+  --plan-native-configs        Preview private network settings.
+  --stage-native-configs DIR   Stage private settings without activating them.
+  --check-native-payload       Verify the supplied native executables.
+
+Optional custom host-list mirror: see the configuration guide.
+For detailed setup errors, set INSTALLER_MODE=verbose.
 HELP
 }
 case "${1:-}" in
@@ -99,24 +117,42 @@ except (mod.Invalid,OSError) as exc:
     raise SystemExit('Host schedule unavailable: '+(str(exc) if type(exc) is mod.Invalid else type(exc).__name__)) from None
 PYHOSTS
     exit;;
-  ''|--retire-legacy|--create-private|--host-mirror) ;;
+  ''|--update|--retire-legacy|--host-mirror) ;;
   *) fail 'Unknown option; run --help.';;
 esac
-installed
+# A historical installation can run the selected release's installer from a
+# root-protected Git checkout without first overwriting the installed code.
+code_root=$APP
+recovery_args=()
+if [[ ${1:-} == --update && $HERE != "$APP" ]]; then
+  root
+  [[ $HERE == /var/backups/alltune2/* && -d $HERE/.git && ! -L $HERE/.git ]] || fail 'Use a protected Git checkout under /var/backups/alltune2.'
+  directory=$HERE
+  while [[ $directory == /var/backups/alltune2 || $directory == /var/backups/alltune2/* ]]; do
+    [[ -d $directory && ! -L $directory ]] || fail 'Unsafe protected update checkout.'
+    identity=$(stat -c '%u:%a' -- "$directory") || fail 'Cannot inspect protected update checkout.'
+    IFS=: read -r owner mode <<< "$identity"
+    [[ $owner == 0 && $mode =~ ^[0-7]+$ ]] && (( (8#$mode & 8#22) == 0 )) || fail 'Unsafe protected update checkout.'
+    directory=$(dirname -- "$directory")
+  done
+  code_root=$HERE
+  recovery_args=(--update)
+else
+  installed
+fi
 [[ $(. /etc/os-release; printf '%s:%s' "${ID:-}" "${VERSION_ID:-}") == debian:13 ]] || fail 'Debian 13 / ASL3 is required.'
 [[ -x /usr/sbin/asterisk ]] || fail 'ASL3 Asterisk is required.'
 # Validate options before the package manager. No background work or RF actions.
 args=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --retire-legacy) shift;;
-    --create-private) [[ $# -ge 4 && $2 =~ ^[0-9]+$ && $3 =~ ^[0-9]+$ && $4 =~ ^[0-9]+$ ]] || fail 'Specify NODE BACKEND_PORT ASTERISK_PORT.'; shift 4;;
+    --update|--retire-legacy) shift;;
     --host-mirror) [[ $# -ge 2 && $2 == https://* ]] || fail 'Specify an authorized HTTPS base.'; shift 2;;
     *) fail 'Unexpected installation option.';;
   esac
 done
 lock_maintenance
-ALLTUNE2_SETUP_LOCK_FD=7 /usr/bin/python3 -I -B "$APP/install/native_setup.py" --check-recovery
+ALLTUNE2_SETUP_LOCK_FD=7 /usr/bin/python3 -I -B "$code_root/install/native_setup.py" --check-recovery "${recovery_args[@]}"
 printf '\nPlease wait while AllTune2 installs. This may take some time.\n\n'
 packages=(apache2 php libapache2-mod-php php-cli sudo git ca-certificates python3 cron logrotate iproute2 procps util-linux openssl libstdc++6 libcodec2-1.2 zlib1g libzstd1)
 missing=()
@@ -125,7 +161,7 @@ for p in "${packages[@]}"; do
 done
 if (( ${#missing[@]} )); then
   [[ ${ALLTUNE2_SKIP_APT:-0} != 1 ]] || fail 'Missing runtime packages; ALLTUNE2_SKIP_APT is set.'
-  ALLTUNE2_SETUP_LOCK_FD=7 /usr/bin/python3 -I -B "$APP/install/native_setup.py" --preflight-packages "${args[@]}"
+  ALLTUNE2_SETUP_LOCK_FD=7 /usr/bin/python3 -I -B "$code_root/install/native_setup.py" --preflight-packages "${args[@]}"
   [[ ! -L /var/log/alltune2-setup ]] || fail 'Unsafe installer log directory.'
   install -d -o root -g root -m 0700 /var/log/alltune2-setup
   log=$(mktemp /var/log/alltune2-setup/packages.XXXXXXXX.log)
@@ -133,8 +169,13 @@ if (( ${#missing[@]} )); then
     DEBIAN_FRONTEND=noninteractive apt-get update 7>&-
     DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" 7>&-
   else
-    (export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y "${missing[@]}") 7>&- >"$log" 2>&1 || fail "Package installation failed; see $log."
+    if ! (export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y "${missing[@]}") 7>&- >"$log" 2>&1; then
+      # A single actionable failure line; keep full apt transcript root-only.
+      reason=$(grep -E '^(E:|Err:|dpkg: error:|error:|Failed to|Could not)' "$log" | tail -n 1 | cut -c1-220 || true)
+      [[ -n "$reason" ]] || reason='package manager reported an error'
+      fail "Dependency installation failed: $reason. Protected log: $log"
+    fi
   fi
 fi
 export ALLTUNE2_SETUP_LOCK_FD=7
-exec /usr/bin/python3 -I -B "$APP/install/native_setup.py" "${args[@]}"
+exec /usr/bin/python3 -I -B "$code_root/install/native_setup.py" "${args[@]}"

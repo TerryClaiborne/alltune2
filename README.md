@@ -1,10 +1,8 @@
 # AllTune2
 
-### One dashboard for AllStarLink 3 and your digital networks
+AllTune2 is a web dashboard for **AllStarLink 3**, BrandMeister, TGIF, M17, IPSC3, YSF, D-Star, P25, NXDN and EchoLink. Connect to digital networks, change talkgroups, manage Favorites and view connection status in one place.
 
-AllTune2 is a browser-based radio control center for **Debian 13 (ASL3)** on **ARM64/aarch64** (including compatible Raspberry Pi systems) and **AMD64/x86_64**. It lets you manage BrandMeister, TGIF, M17, IPSC3, YSF, D-Star, P25, NXDN, AllStarLink, and EchoLink from one place, with saved Favorites, Live Status, spoken audio alerts, and Local Monitor / Transceive controls. Native network connections, talkgroup changes and switching between networks have been streamlined for more responsive operation.
-
-**All eight digital networks now use native backends.** AllTune2 no longer requires DVSwitch, Analog_Bridge, MMDVM_Bridge or external md380-emu for digital network operation. AllStarLink and Asterisk are still required. Existing DVSwitch software and configuration are retained.
+The eight digital networks use native backends. **DVSwitch is not required for those connections.** AllStarLink 3 and an existing private digital-audio endpoint are still required.
 
 <p align="center"><a href="screenshot.png"><img src="screenshot.png" alt="AllTune2 dark dashboard" width="850"></a></p>
 <p align="center"><em>Dark dashboard</em></p>
@@ -14,28 +12,24 @@ AllTune2 is a browser-based radio control center for **Debian 13 (ASL3)** on **A
 
 ## Requirements
 
-- A working **AllStarLink 3** installation on Debian 13.
-- ARM64/aarch64 or AMD64/x86_64. All eight native backends are supplied for both architectures.
-- Your callsign and the IDs, registrations and credentials required by the networks you use.
+- **Debian 13 with a working AllStarLink 3 installation.**
+- **ARM64/aarch64 or AMD64/x86_64.** Both sets of binaries are included.
+- An existing, working ASL3 private audio endpoint. AllTune2 does not create Asterisk nodes or edit `rpt.conf`.
+- Your callsign and the IDs/passwords for the networks you plan to use.
 
-## First-Time Installation
-
-Disconnect active AllTune2 connections before installing or updating. Do not interrupt unrelated AllStarLink or EchoLink connections.
+## Install
 
 ```bash
 cd /var/www/html
 sudo git clone https://github.com/TerryClaiborne/alltune2.git alltune2
-cd /var/www/html/alltune2
-sudo ./setup_alltune2.sh
+sudo /var/www/html/alltune2/setup_alltune2.sh
 ```
 
-Setup creates missing configuration files and selects the correct backend binaries. Existing settings and Favorites are preserved during updates.
+When setup finishes, open `http://YOUR_NODE_IP/alltune2/public/`. Review your settings before connecting. See the **[Configuration Guide](docs/configuration.md)** for each network.
 
-Review your configuration before connecting. Set the administrator password using the command below. For an existing DVSwitch installation, see the [setup notes](docs/configuration.md#setup-notes).
+## Updating an existing installation
 
-## Updating an Existing Installation
-
-Disconnect from active networks and close the AllTune2 dashboard before updating. Keep the dashboard closed until setup finishes.
+Disconnect active AllTune2 digital connections and close its dashboard before updating. Leave unrelated AllStarLink and EchoLink connections alone.
 
 ```bash
 cd /var/www/html/alltune2
@@ -43,177 +37,95 @@ sudo git pull origin main
 sudo ./setup_alltune2.sh
 ```
 
-After updating, refresh your browser with Ctrl+F5. Supported older installations can update directly without installing intermediate releases. If setup fails, retain the reported protected recovery directory.
+After updating, refresh your browser with **Ctrl+F5**. Keep a complete backup of your installation, including `.git`, before pulling if you need to be able to restore the exact previous revision. If setup fails, retain the reported protected recovery directory. If Git refuses the pull, including a conflict involving `data/favorites.txt`, do not force it or discard private files; see the [Configuration Guide](docs/configuration.md#setup-notes). No existing Git tag or release needs to be removed.
 
-If Git reports a conflict with an older tracked Favorites file, see [Troubleshooting](#legacy-favorites-update-conflict).
+## Configure your networks
 
-## Apache Logging After ASL3 Updates
+The installer creates missing private configuration files and preserves existing settings and Favorites during updates. Set your own callsign, node numbers, IDs and network credentials as needed.
 
-ASL3 appliance updates may replace Apache site configurations and remove shared access-log polling filters. After an ASL3 appliance update, rerun the AllTune2 installer to restore shared filtering while preserving normal request logging:
+**[Configuration Guide: all nine INI files, with examples](docs/configuration.md)**
 
-```bash
-cd /var/www/html/alltune2
-sudo ./setup_alltune2.sh
-```
+You only need to configure the networks you use. Keep the private-node settings and audio ports selected by the installer unless you know they must change.
 
-## Configure AllTune2
+## Dashboard login
 
-**[Configuration Guide — all nine INI examples](docs/configuration.md)**
-
-The guide shows each configuration file, what its settings mean, and how to edit it. You only need to configure the networks you use.
-
-**YSF / FCS:** Setup fills the station callsign, registered DMR subscriber ID and USRP endpoint when they are available. New or previously unfilled FCS frequency and grid fields receive editable informational defaults; existing valid settings are preserved. The defaults do not tune a radio or represent your actual location. See [YSF / FCS configuration](docs/configuration.md#8-ysf--fcs--ysfdini) to enter your own frequencies and six-character grid locator.
-
-## Reflector Hostfiles
-
-Update P25, NXDN, YSF, FCS and D-Star hostfiles:
-
-```bash
-sudo /var/www/html/alltune2/setup_alltune2.sh --update-hostfiles
-```
-
-See [Host-list management](docs/configuration.md#host-list-management) for additional options.
-
-## Open the dashboard
-
-On your local network:
-
-```text
-http://YOUR_NODE_IP/alltune2/public/
-```
-
-For remote access, prefer Tailscale or another VPN you control. If you expose the dashboard publicly, use a hostname or DDNS name with a trusted HTTPS certificate (for example Let’s Encrypt) and keep web login enabled. A DDNS name alone does not create a trusted certificate.
-
-## Web login and security
-
-AllTune2 can run without login (`ALLTUNE2_AUTH_ENABLED=0`) or with a single-admin password (`ALLTUNE2_AUTH_ENABLED=1`). When login is enabled, logged-out users see the dashboard, status, and Favorites in View Only mode; connect, disconnect, DTMF, and Favorites editing require sign-in.
-
-Set or change the password (the script stores a hash, never plaintext):
+To set or change your administrator password:
 
 ```bash
 sudo /var/www/html/alltune2/setup_alltune2.sh --set-admin-password
 ```
 
-Disable login when appropriate for a controlled private network:
+To disable dashboard login on a network you control:
 
 ```bash
 sudo /var/www/html/alltune2/setup_alltune2.sh --disable-auth
 ```
 
-Run normal setup before using either authentication command. The password utility is internal to setup; use the two documented commands above. Cancelling password setup or entering mismatched passwords makes no configuration changes. Passwords must be nonempty and at most 72 bytes. Disabling login preserves the existing password hash and administrator name.
-
-Normal setup and update leave existing authentication settings unchanged. The installer also applies Apache protections that block direct browser access to config, log, helper, and data files while allowing the public dashboard and API.
+For access from outside your home network, use a VPN such as Tailscale, or HTTPS with a valid certificate and web login enabled. Do not expose an unprotected control dashboard to the internet.
 
 ## Using AllTune2
 
-1. Select the network and choose **Transceive** or **Local Monitor** where applicable.
-2. Enter a target manually or load a Favorite.
-3. Press **Connect** and confirm in Live Status.
-4. Use **Disconnect**, **Disconnect Digital**, or **Disconnect All** as needed.
+1. Choose a network and **Transceive** or **Local Monitor**, where available.
+2. Enter a talkgroup, reflector or node number, or choose a Favorite.
+3. Select **Connect** and check **Live Status**.
+4. Select **Disconnect** when finished.
 
-| Network | Target and notes |
+| Network | What to enter |
 |---|---|
-| **BrandMeister** | Talkgroup number or Favorite. Private calls: append one `#` to a DMR ID. Select another TG and Connect to change. |
-| **TGIF** | Talkgroup number or Favorite. Select another TG and Connect to change. |
-| **M17** | Reflector and module selection or Favorite. M17D uses its native audio path and configurable gain/AGC settings. |
-| **IPSC3** | Talkgroup number or Favorite. Select another TG and Connect to change; the active IPSC3 server is selected in `ipsc3d.ini`. |
-| **YSF** | Enter a YSF reflector number (e.g. `00074`, without the YSF prefix), an FCS room number (e.g. `FCS00106`), or a `host:port` address. |
-| **D-Star** | REF, XRF, DCS or XLX reflector and module; requires `DSTAR_ENABLED=1`. |
-| **P25** | Reflector talkgroup; requires `P25_ENABLED=1`. |
-| **NXDN** | Reflector talkgroup; requires `NXDN_ENABLED=1`. |
-| **AllStarLink** | Node number. Additional direct AllStarLink connections can be stacked. |
-| **EchoLink** | Mapped target: `3` + six-digit EchoLink node (example `3001234`). |
+| BrandMeister / TGIF / IPSC3 | Talkgroup number or a saved Favorite. For a BrandMeister private call, append `#` to the DMR ID. |
+| M17 | Reflector and module. |
+| YSF / FCS | Reflector number such as `00074`, or an FCS room such as `FCS00106`. |
+| D-Star | REF, XRF, DCS or XLX reflector and module. |
+| P25 / NXDN | Reflector talkgroup. |
+| AllStarLink | Node number. |
+| EchoLink | `3` followed by a six-digit EchoLink node number. |
 
-**EchoLink safeguards:** AllTune2 allows only one dashboard-initiated outbound EchoLink direct link at a time. Incoming EchoLink connections are not limited by this rule. An outbound mode change can be blocked while another EchoLink connection is active to avoid interrupting it or triggering unsafe resets.
+**Local Monitor** lets you listen without transmitting audio back to that connection. Where supported, you can switch between Local Monitor and Transceive in **Live Status → Connected Nodes**.
 
-### Connected nodes and modes
+**Disconnect Digital** disconnects the managed digital network while preserving direct AllStarLink and EchoLink links. **Disconnect All** removes AllTune2-managed connections; it does **not** restart Asterisk.
 
-In **Live Status → Connected Nodes**, click the **Transceive** or **Local Monitor** label on an eligible AllStarLink, EchoLink, or private digital-audio node row to change the mode on your side (including incoming links). Local Monitor lets you hear the remote station without sending your transmitted audio back. Raw IAX channels, Web Transceiver connections, and named app_rpt/IAX clients do not have this control.
+Use **Favorites** to save your frequently used networks and nodes. Your private Favorites are kept in `data/favorites.txt` and preserved during normal updates.
 
-**AllStarLink mode-change compatibility:** Some remote AllStarLink nodes or reflectors may not accept a live Transceive / Local Monitor mode change and may drop or temporarily refuse the connection. If this occurs, AllTune2 reports the failure and clears stale local tracking so a new connection can be attempted. This behavior is controlled by the remote node/reflector and may not occur on other nodes.
+## Reflector host lists
 
-**Disconnect** stops the managed network first; subsequent presses disconnect one outbound direct node at a time. **Disconnect Digital** stops the managed network and removes its private link while preserving direct AllStarLink and EchoLink connections. **Disconnect Before Connect** removes the managed/private path and previous dashboard-started direct links when connecting to AllStarLink or EchoLink; with it off, existing connections can remain. **Disconnect All** performs a broader reset and restarts Asterisk.
+Setup maintains P25, NXDN, YSF, FCS and D-Star reflector lists, using valid local lists first and preserving the last good copy. On a system without existing lists, some reflector directories may be unavailable until an appropriate HTTPS mirror is configured. Missing optional directories do not prevent normal installation or updating.
 
-Spoken browser alerts announce supported connect and disconnect events. When the standalone AllStar View application is installed, a navigation button appears.
+For a DVSwitch-free installation, see the [reflector list setup instructions](docs/configuration.md#reflector-choices-and-host-lists) to select an authorized HTTPS mirror if needed.
 
-### Favorites
+If a host list needs a manual refresh:
 
-Search, sort, save, edit, and load Favorites for any supported network. The dashboard **Save Favorite** button detects an existing entry with the same target and mode so you can update it instead of creating a duplicate.
-
-When an AllStarLink or EchoLink node is connected, a star appears in Live Status:
-- `☆` — not yet saved; click to add it.
-- `★` — already saved; click to edit it.
-
-Your personal list is stored at `/var/www/html/alltune2/data/favorites.txt`. A neutral example is provided at `data/favorites.example.txt`. **Normal installer updates preserve your existing `favorites.txt`; it is created from the example only when the live file does not already exist.** Do not commit your live Favorites file.
+```bash
+sudo /var/www/html/alltune2/setup_alltune2.sh --update-hostfiles
+```
 
 ## Troubleshooting
 
-| Problem | Check first |
+| Problem | What to try |
 |---|---|
-| **BrandMeister does not connect** | `config.ini`, `bmtd/config/bmtd.ini`, `logs/bmtd.log`. Run `sudo /var/www/html/alltune2/bmtd/alltune2-bmtd-helper.sh status`. Verify host, port, password, DMR ID, and hotspot ID. |
-| **TGIF does not connect or audio is wrong** | `tgif/config/tgifd.ini`, `logs/tgifd.log`. Run `sudo /var/www/html/alltune2/tgif/alltune2-tgifd-helper.sh status`. Confirm `security_key`, IDs, `startup_tg`/`options`, and `[native_audio]` settings. |
-| **M17 does not connect or audio is missing** | `m17d/config/m17d.ini`, `logs/m17d.log`. Run `sudo /var/www/html/alltune2/m17d/alltune2-m17d-helper.sh status`. Confirm callsign, node values, `[native_audio]` ports/gain/AGC, and Codec2 runtime. |
-| **IPSC3 does not connect or audio/identity is wrong** | `ipsc3/config/ipsc3d.ini`, `logs/ipsc3d.log`. Run `sudo /var/www/html/alltune2/ipsc3/alltune2-ipsc3d-helper.sh status`. Confirm server/security key, gateway DMR ID, separate hotspot/repeater ID, node values, and `[native_audio]` settings. |
-| **YSF / D-Star / P25 / NXDN missing** | Check the applicable enable flag, the native backend INI and reflector hostfiles. |
-| **YSF or FCS room will not connect** | Check the room number and try another room. Some listed rooms may be offline. |
-| **Native backend audio too loud / too quiet** | Adjust the backend's `[native_audio] rx_gain` / `tx_gain`. AGC is enabled by default to reduce talker-to-talker level variation. |
-| **YSF / D-Star / P25 / NXDN audio problem** | Check the native backend INI, USRP ports and audio settings. |
-| **YSF works but FCS does not** | Confirm your registered DMR subscriber ID in `[fcs] radio_id`, positive frequencies in Hz and uppercase six-character grid locator in `ysfd/config/ysfd.ini`. Setup fills recognized missing metadata; standard YSF does not use FCS fields. |
-| **Login not working** | Review the auth lines in `config.ini` and use `--set-admin-password`. Do not hand-edit the hash. |
-| **HTTPS certificate warning** | Confirm the browser hostname matches the certificate and that ports 80/443 reach the node rather than the router. |
-| **After an update** | Follow the Update instructions above, including running setup. |
+| A network will not connect | Check that network's `.ini` file and the corresponding log in `logs/`. See the [Configuration Guide](docs/configuration.md). |
+| No audio or incorrect level | Check the network's `[native_audio]` settings and your existing private audio endpoint. |
+| D-Star, P25 or NXDN not listed | Check its enable setting in `config.ini` and its network configuration. |
+| YSF works, FCS does not | Check your FCS DMR ID, frequency fields and six-character grid locator in `ysfd.ini`. |
+| Cannot log in | Use the password command above; do not edit the password hash by hand. |
+| Setup reports an error | Keep the reported protected recovery directory. Do not rerun repeatedly without investigating the error. |
+| Apache or dashboard problems after an ASL3 update | Rerun the normal AllTune2 setup command to check its own Apache integration. |
 
-### Legacy Favorites update conflict
+### Updating older DVSwitch installations
 
-<details>
-<summary>Show recovery instructions for older releases</summary>
+AllTune2 handles supported older configurations during normal setup; you do not need `--retire-legacy`. **On some older systems, setup may stop and disable the verified Analog Bridge service that owns the private audio port.** Setup checks systemd dependencies first; if another application uses that bridge, review the dependency before upgrading. The installer does not uninstall DVSwitch or edit its configuration. It stops when it cannot safely verify the audio endpoint.
 
-If Git refuses an update because an older release tracked your edited `data/favorites.txt`, do not discard your Favorites or reset the repository. With the dashboard closed, use this alternative **only for that specific conflict**:
+### Keep your data private
 
-```bash
-sudo bash <<'PRESERVE_FAVORITES'
-set -euo pipefail
-umask 077
-cd /var/www/html/alltune2
-git ls-files --error-unmatch data/favorites.txt >/dev/null
-[[ -d data && ! -L data && -f data/favorites.txt && ! -L data/favorites.txt ]]
-install -d -m 0700 /var/backups/alltune2
-saved=$(mktemp -d /var/backups/alltune2/FAVORITES-XXXXXXXX)
-cp -a -- data/favorites.txt "$saved/favorites.txt"
-echo "Protected Favorites: $saved/favorites.txt"
-git restore --source=HEAD --worktree -- data/favorites.txt
-if ! (umask 022; git pull --ff-only origin main); then
-    cp -a -- "$saved/favorites.txt" data/favorites.txt
-    exit 1
-fi
-mkdir -p data
-cp -a -- "$saved/favorites.txt" data/favorites.txt
-./setup_alltune2.sh
-PRESERVE_FAVORITES
-```
-
-Keep the protected Favorites copy until you have confirmed your update. Do not use this procedure to discard other local changes.
-
-</details>
-
-### Keep your local data private
-
-Do not publish live INI files, passwords, logs or personal Favorites. The installer preserves existing private settings. Leave existing DVSwitch configuration files unchanged.
-
----
-
-**Release history and upgrade-specific notes are documented with each [GitHub release](https://github.com/TerryClaiborne/alltune2/releases).**
-
-**Support:** [GitHub issues](https://github.com/TerryClaiborne/alltune2/issues). Do not include private configuration or credentials in issue reports.
-
-**Author:** Terry Claiborne (KC3KMV).
+Do not publish your live configuration files, credentials, logs or Favorites. Use the [GitHub issues page](https://github.com/TerryClaiborne/alltune2/issues) for support without including secrets. See [GitHub releases](https://github.com/TerryClaiborne/alltune2/releases) for release history.
 
 ## Uninstall
 
-Disconnect AllTune2 and close its dashboard before uninstalling.
+Disconnect AllTune2 and close its dashboard, then run:
 
 ```bash
 sudo /var/www/html/alltune2/setup_alltune2.sh --uninstall
 ```
 
-Type `UNINSTALL` when prompted. The uninstaller retains protected recovery data and preserves ASL3, the private audio node, DVSwitch and Cockpit.
+Confirm by typing `UNINSTALL` when prompted. Uninstall retains protected recovery data and leaves ASL3, DVSwitch and Cockpit intact.
+
+**Author:** Terry Claiborne (KC3KMV).

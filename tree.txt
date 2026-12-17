@@ -45,7 +45,6 @@ dstard/config/dstard.ini.example
 install/apache/alltune2-security.conf
 install/native_setup.py
 install/sudoers/alltune2-native-reflectors
-install/systemd/alltune2-reflector@.service
 ipsc3/alltune2-ipsc3d-helper.sh
 ipsc3/bin/ipsc3d-amd64
 ipsc3/bin/ipsc3d-arm64

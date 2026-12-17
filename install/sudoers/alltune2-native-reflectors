@@ -1,6 +1,7 @@
 # Staged production-layout native reflector transports only.
 # The controller validates request and shared lock identity; retain stdin fd.
-Cmnd_Alias ALLTUNE2_NATIVE_REFLECTOR_TRANSPORT = /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d inventory, \
+Cmnd_Alias ALLTUNE2_NATIVE_REFLECTOR_TRANSPORT = /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py all snapshot, \
+    /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d inventory, \
     /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d stop, \
     /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d preflight [0-9]*, \
     /usr/bin/python3 -I /var/www/html/alltune2/bin/alltune2-reflector-request.py p25d connect [0-9]*, \

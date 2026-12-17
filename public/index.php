@@ -439,11 +439,10 @@ $activityLines[] = [
 
                                 <button
                                     type="button"
-                                    class="btn btn-danger control-action-button btn-with-subtext"
+                                    class="btn btn-danger control-action-button"
                                     id="disconnect-all-button"
                                 >
                                     <span class="btn-main">Disconnect All</span>
-                                    <span class="btn-subtext">Restart Asterisk</span>
                                 </button>
                             </div>
 

@@ -12,6 +12,7 @@ require_once dirname(__DIR__) . '/app/Support/LifecycleAuthority.php';
 require_once dirname(__DIR__) . '/app/Support/ReflectorNative.php';
 
 use App\Support\LifecycleAuthority;
+use App\Support\ReflectorNative;
 use App\Support\DeploymentContext;
 use App\Support\P25Native;
 use App\Support\NxdnNative;
@@ -1090,14 +1091,25 @@ function managed_session_needs_configured_private_node(
         );
 }
 
-// Read the native status and pre-upgrade safety fence under one nonblocking observation.
-$nativeSnapshot = LifecycleAuthority::withObservation(static function (?string $generation): ?array {
-    if ($generation === null) return null;
-    return ['generation' => $generation,
-        'migration_blocked' => !LifecycleAuthority::migrationRouteClear(LifecycleAuthority::directory()),
-        'p25' => P25Native::observation(), 'nxdn' => NxdnNative::observation(),
-        'ysf' => YsfNative::observation(), 'dstar' => DstarNative::observation()];
-});
+// Fresh, root-verified request-scoped snapshot replaces the retired controller
+// heartbeat. One existing exclusive lifecycle authority, one bounded read-only
+// child, and no persistent worker; if the lock or live route is unobservable,
+// do not equate that with idle or allow cleanup.
+$nativeSnapshot = null;
+if (LifecycleAuthority::acquire(0.0)) {
+    try {
+        $generation=LifecycleAuthority::current();
+        $blocked=!LifecycleAuthority::migrationRouteClear();
+        $statuses= $generation !== null && !$blocked ? ReflectorNative::liveSnapshot() : null;
+        if ($generation !== null && is_array($statuses)) {
+            $nativeSnapshot=['generation'=>$generation,'migration_blocked'=>$blocked,
+                'p25'=>$statuses['p25'],'nxdn'=>$statuses['nxdn'],
+                'ysf'=>$statuses['ysf'],'dstar'=>$statuses['dstar']];
+        } elseif ($blocked) {
+            $nativeSnapshot=['generation'=>$generation,'migration_blocked'=>true];
+        }
+    } finally { LifecycleAuthority::release(); }
+}
 $migrationBlocked = !empty($nativeSnapshot['migration_blocked']);
 $originalStatusSession = $_SESSION;
 if ($migrationBlocked) {
@@ -1630,6 +1642,20 @@ if ($recoveryPending !== []) {
     $privateNodeLinkLost = false;
 }
 
+// A failed read-only snapshot is UNKNOWN, not evidence of a disconnect.
+// Preserve recovery labels when the privileged observer established them.
+if ($p25ObservationMissing) $p25State = 'Status unavailable';
+if ($nxdnObservationMissing) $nxdnState = 'Status unavailable';
+if ($ysfObservationMissing) $ysfState = 'Status unavailable';
+if ($dstarObservationMissing) $dstarState = 'Status unavailable';
+
+// A connected backend with lost/truncated session-log provenance does not
+// imply an unkeyed radio.  Explicitly display unknown activity instead.
+if ($p25Active && empty($p25Observation['activity_verified'])) $p25State .= ' (activity unavailable)';
+if ($nxdnActive && empty($nxdnObservation['activity_verified'])) $nxdnState .= ' (activity unavailable)';
+if ($ysfActive && empty($ysfObservation['activity_verified'])) $ysfState .= ' (activity unavailable)';
+if ($dstarActive && empty($dstarObservation['activity_verified'])) $dstarState .= ' (activity unavailable)';
+
 $nodeTxOrDvSwitchKeyed = $nodeTxActive || $dvswitchNodeKeyed;
 
 $bmKeyed = $bmActive && $nodeTxOrDvSwitchKeyed;
@@ -1778,6 +1804,7 @@ $networkStatus = [
         'target' => $ysfActive ? $ysfObservation['target'] : '',
         'rx' => $ysfActive && $ysfObservation['rx'],
         'tx' => $ysfActive && $ysfObservation['tx'],
+        'activity_verified' => $ysfActive && !empty($ysfObservation['activity_verified']),
     ],
     'dstar' => [
         'state' => $dstarState,
@@ -1788,6 +1815,7 @@ $networkStatus = [
         'target' => $dstarActive ? $dstarObservation['target'] : '',
         'rx' => $dstarActive && $dstarObservation['rx'],
         'tx' => $dstarActive && $dstarObservation['tx'],
+        'activity_verified' => $dstarActive && !empty($dstarObservation['activity_verified']),
     ],
     'p25' => [
         'state' => $p25State,
@@ -1798,6 +1826,7 @@ $networkStatus = [
         'target' => $p25Active ? $p25Observation['target'] : '',
         'rx' => $p25Active && $p25Observation['rx'],
         'tx' => $p25Active && $p25Observation['tx'],
+        'activity_verified' => $p25Active && !empty($p25Observation['activity_verified']),
     ],
     'nxdn' => [
         'state' => $nxdnState,
@@ -1808,6 +1837,7 @@ $networkStatus = [
         'target' => $nxdnActive ? $nxdnObservation['target'] : '',
         'rx' => $nxdnActive && $nxdnObservation['rx'],
         'tx' => $nxdnActive && $nxdnObservation['tx'],
+        'activity_verified' => $nxdnActive && !empty($nxdnObservation['activity_verified']),
     ],
     'allstar' => [
         'state' => $allstarState,

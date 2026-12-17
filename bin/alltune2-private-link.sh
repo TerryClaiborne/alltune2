@@ -311,6 +311,7 @@ def backend_plan(root, endpoint):
 def cli():
     p=argparse.ArgumentParser(description='Read-only ASL3 endpoint discovery and provisioning plan')
     p.add_argument('mode',choices=['discover','tuple','plan','verify']); p.add_argument('rpt',type=Path); p.add_argument('--main'); p.add_argument('--private'); p.add_argument('--listen'); p.add_argument('--peer'); p.add_argument('--create',action='store_true'); p.add_argument('--app-root',type=Path); p.add_argument('--station',action='store_true'); p.add_argument('--installer-plan',type=Path); p.add_argument('--auto-create',action='store_true'); a=p.parse_args()
+    need(not a.create and not a.auto_create, 'Private ASL3 node provisioning prohibited; existing nodes only')
     need(a.app_root is None or a.mode=='plan','Application root is only supported in plan mode')
     need(not a.station or a.mode=='plan','Station discovery is only supported in plan mode')
     if a.mode=='tuple':

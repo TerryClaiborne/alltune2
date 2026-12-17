@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Shared synchronous root transport. Fixed backend allowlist; controller
-independently verifies the lock owner and passed descriptor. No shell."""
-import array, json, os, re, socket, stat, sys
+"""Bounded root request. Fixed backend allowlist and inherited lifecycle authority. No shell."""
+import importlib.util, json, os, re, stat, sys
 from pathlib import Path
 
+sys.dont_write_bytecode=True
 BACKENDS = ('p25d', 'nxdnd', 'ysfd', 'dstard')
 
 def request_for(kind, args):
+    if kind=='all' and args==['snapshot']:
+        return {'action':'snapshot'}
     if kind not in BACKENDS:
         raise RuntimeError('Invalid reflector backend')
     if len(args)==1 and args[0] in ('inventory','stop'):
@@ -30,22 +32,15 @@ def main():
     args=sys.argv[1:]
     if not args: raise RuntimeError('Backend required')
     kind=args[0]; request=request_for(kind,args[1:])
-    socket_path=Path('/run')/('alltune2-'+kind)/(kind+'-control.sock')
     if not stat.S_ISREG(os.fstat(0).st_mode): raise RuntimeError('Lifecycle descriptor required on stdin')
-    with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as s:
-        s.settimeout(120); s.connect(str(socket_path))
-        payload=(json.dumps(request)+'\n').encode()
-        n=s.sendmsg([payload],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[0]))])
-        if n<len(payload): s.sendall(payload[n:])
-        s.shutdown(socket.SHUT_WR)
-        out=b''
-        while not out.endswith(b'\n') and len(out)<=8192:
-            part=s.recv(4096)
-            if not part: break
-            out+=part
-    if len(out)>8192 or not out.endswith(b'\n'): raise RuntimeError('Incomplete '+kind.upper()+' controller response')
-    result=json.loads(out)
-    if not isinstance(result,dict) or type(result.get('ok')) is not bool: raise RuntimeError('Invalid '+kind.upper()+' controller response')
+    path=Path(__file__).resolve().parent/'alltune2-reflector-lifecycle.py'
+    st=path.lstat()
+    if not stat.S_ISREG(st.st_mode) or st.st_uid!=0 or st.st_nlink!=1 or st.st_mode&0o022:
+        raise RuntimeError('Untrusted native lifecycle helper')
+    spec=importlib.util.spec_from_file_location('reflector_lifecycle',path)
+    module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    result=module.dispatch_snapshot(0) if kind=='all' else module.dispatch_request(kind,request,0)
+    if not isinstance(result,dict) or type(result.get('ok')) is not bool: raise RuntimeError('Invalid native response')
     print(json.dumps(result))
 if __name__=='__main__':
     try: main()
