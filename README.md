@@ -25,7 +25,15 @@ sudo git clone https://github.com/TerryClaiborne/alltune2.git alltune2
 sudo /var/www/html/alltune2/setup_alltune2.sh
 ```
 
-When setup finishes, open `http://YOUR_NODE_IP/alltune2/public/`. Review your settings before connecting. See the **[Configuration Guide](docs/configuration.md)** for each network.
+## Open AllTune2
+
+After installation, open a web browser and enter:
+
+```text
+http://YOUR_NODE_IP/alltune2/public/
+```
+
+Replace `YOUR_NODE_IP` with the IP address or hostname of your AllStarLink node. Use the dashboard URL displayed by the installer. Review your settings before connecting; see the **[Configuration Guide](docs/configuration.md)** for each network.
 
 ## Updating an existing installation
 
