@@ -186,7 +186,7 @@ agc_peak_limit=22000
 
 **File:** `/var/www/html/alltune2/m17d/config/m17d.ini`
 
-Enter your callsign and the node numbers from `config.ini`. Reflectors and modules are chosen from the dashboard. M17 uses its own native audio settings; keep the supplied audio/AGC settings unless you need to adjust levels. M17-to-DMR cross-mode operation is not supported.
+Enter your callsign and the node numbers from `config.ini`. Reflectors and modules are chosen from the dashboard. M17D also accepts URF and VEX reflector designators from the official M17 Project directory. Examples: `M17-432 H`, `URF307 A`, `URF587 C`, `VEXJET A`; use `M17-M17#` for the existing Parrot test. Choose a module supported by the reflector operator, especially when the directory does not advertise modules. The current backend requires an IPv4-capable endpoint; manual hostnames and IPv6-only reflectors are not supported. M17 uses its own native audio settings; keep the supplied audio/AGC settings unless you need to adjust levels. M17-to-DMR cross-mode operation is not supported.
 
 Example ([annotated template](../m17d/config/m17d.ini.example)):
 

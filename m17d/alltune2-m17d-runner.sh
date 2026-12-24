@@ -156,11 +156,17 @@ cleanup(){
  exit "$status"
 }
 [[ $EUID -eq 0 ]] || fail 'Run with sudo'
-[[ "$TARGET" == "M17-M17#" || "$TARGET" =~ ^M17-[A-Z0-9-]+[[:space:]][A-Z]$ ]] || fail 'Invalid resolved M17 target'
+[[ "$TARGET" == "M17-M17#" || "$TARGET" =~ ^(M17-[A-Z0-9-]+|URF[A-Z0-9]{3}|VEX[A-Z0-9]{2,5})[[:space:]][A-Z]$ ]] || fail 'Invalid resolved M17 target'
 [[ -n "$HOST" ]] || fail 'Missing M17 reflector host'
 [[ "$PORT" =~ ^[0-9]+$ ]] || fail 'Invalid M17 reflector port'
 [[ "$MODULE" =~ ^[A-Z]$ ]] || fail 'Invalid M17 module'
-[[ "$DESTINATION" == "@ALL" || "$DESTINATION" == "#PARROT" ]] || fail 'Invalid M17 destination'
+if [[ "$TARGET" == URF* ]]; then
+ [[ "${TARGET##* }" == "$MODULE" ]] || fail 'M17 target/module mismatch'
+ printf -v expected_destination '%-8s%s' "${TARGET% *}" "$MODULE"
+ [[ "$DESTINATION" == "$expected_destination" ]] || fail 'Invalid URF destination'
+else
+ [[ "$DESTINATION" == "@ALL" || "$DESTINATION" == "#PARROT" ]] || fail 'Invalid M17 destination'
+fi
 [[ "$RESUME" == normal || "$RESUME" == resume ]] || fail 'Invalid M17 startup path'
 # Prevent concurrent executions of the M17 launcher.
 exec 9>/run/lock/alltune2-m17d.lock

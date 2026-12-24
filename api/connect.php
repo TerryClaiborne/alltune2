@@ -1774,7 +1774,7 @@ if ($action === 'connect' && in_array($mode, ['BM', 'TGIF', 'IPSC3', 'YSF', 'DST
         'TGIF' => preg_match('/^[0-9]{1,8}$/', $preflightTarget) === 1 && (int) $preflightTarget <= 16777215 && $hasRealTgifPassword,
         'IPSC3' => preg_match('/^[0-9]{1,8}$/', $preflightTarget) === 1 &&
             (int) $preflightTarget >= 1 && (int) $preflightTarget <= 16777215 && in_array($ipsc3Slot, ['1', '2'], true),
-        'M17' => preg_match('/^(M17-M17#|M17-[A-Z0-9-]+ [A-Z])$/', strtoupper(trim((string) preg_replace('/\s+/', ' ', $rawTarget)))) === 1,
+        'M17' => preg_match('/^(M17-M17#|(M17-[A-Z0-9-]+|URF[A-Z0-9]{3}|VEX[A-Z0-9]{2,5}) [A-Z])$/', strtoupper(trim((string) preg_replace('/\s+/', ' ', $rawTarget)))) === 1,
         'YSF' => $hasYsfConfigured && YsfNative::target($rawTarget)!==null,
         'DSTAR' => $hasDstarConfigured && DstarNative::target($rawTarget)!==null,
         'P25' => $hasP25Configured && P25Native::target($rawTarget)!==null,
@@ -2126,7 +2126,7 @@ if ($action === 'connect' && $hasRealMyNode && $hasRealDvSwitchNode && isset($ob
     $validDestination = match ($mode) {
         'BM' => preg_match('/^[0-9]{1,7}#?$/', $nativeTarget) === 1 && (!str_ends_with($nativeTarget, '#') || (int) $nativeTarget > 0),
         'TGIF' => preg_match('/^[0-9]{1,8}$/', $nativeTarget) === 1 && (int) $nativeTarget <= 16777215 && $hasRealTgifPassword,
-        'M17' => preg_match('/^(M17-M17#|M17-[A-Z0-9-]+ [A-Z])$/', $nativeTarget) === 1,
+        'M17' => preg_match('/^(M17-M17#|(M17-[A-Z0-9-]+|URF[A-Z0-9]{3}|VEX[A-Z0-9]{2,5}) [A-Z])$/', $nativeTarget) === 1,
         'IPSC3' => preg_match('/^[0-9]{1,8}$/', $nativeTarget) === 1 &&
             (int) $nativeTarget >= 1 && (int) $nativeTarget <= 16777215 && in_array($ipsc3Slot, ['1', '2'], true),
         default => false,
@@ -2173,9 +2173,9 @@ if ($action === 'connect' && $mode === 'M17') {
         respond(session_payload('ERROR: M17D NOT INSTALLED', ['ok' => false]), 503);
     }
     $m17Target = strtoupper(trim((string) preg_replace('/\s+/', ' ', $rawTarget)));
-    if (!preg_match('/^(M17-M17#|M17-[A-Z0-9-]+ [A-Z])$/', $m17Target)) {
+    if (!preg_match('/^(M17-M17#|(M17-[A-Z0-9-]+|URF[A-Z0-9]{3}|VEX[A-Z0-9]{2,5}) [A-Z])$/', $m17Target)) {
         respond(session_payload(
-            'ERROR: M17 TARGET MUST BE REFLECTOR MODULE, FOR EXAMPLE M17-432 C, OR M17-M17# FOR PARROT',
+            'ERROR: M17 TARGET MUST BE REFLECTOR MODULE, FOR EXAMPLE M17-432 C, URF921 A, VEX777 A, OR M17-M17# FOR PARROT',
             ['ok' => false]
         ), 422);
     }

@@ -60,7 +60,7 @@ m17_recovery_scope(){
   fi
   if [[ ${#lines[@]} -eq 4 && "${lines[0]}" == "$current" && "${lines[1]}" == scope=dmr &&
         "${lines[2]}" =~ ^handoff_from=(bmtd|tgifd|ipsc3d)$ &&
-        "${lines[3]}" =~ ^target=(M17-M17\#|M17-[A-Z0-9-]+[[:space:]][A-Z])$ ]]; then
+        "${lines[3]}" =~ ^target=(M17-M17\#|(M17-[A-Z0-9-]+|URF[A-Z0-9]{3}|VEX[A-Z0-9]{2,5})[[:space:]][A-Z])$ ]]; then
     echo dmr; return 0
   fi
   if [[ ${#lines[@]} -eq 6 && "${lines[0]}" == active=false &&

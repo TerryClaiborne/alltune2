@@ -649,7 +649,7 @@ dmr_handoff_to_m17() {
   local m17_cfg="$APP_DIR/m17d/config/m17d.ini" m17_helper="$APP_DIR/m17d/alltune2-m17d-helper.sh"
   local m17_marker="${STATE_FILE%/*}/alltune2-m17-recovery.sha256"
   case "$source" in bmtd) runtime="$TMP_CFG";; tgifd|ipsc3d) runtime="$CFG_FILE";; *) fail_json handoff 'Invalid DMR source.';; esac
-  [[ "$target" == M17-M17# || "$target" =~ ^M17-[A-Z0-9-]+[[:space:]][A-Z]$ ]] || fail_json handoff 'Invalid M17 target.'
+  [[ "$target" == M17-M17# || "$target" =~ ^(M17-[A-Z0-9-]+|URF[A-Z0-9]{3}|VEX[A-Z0-9]{2,5})[[:space:]][A-Z]$ ]] || fail_json handoff 'Invalid M17 target.'
   [[ -x "$m17_helper" && -r "$m17_cfg" && -r "$runtime" ]] || dmr_handoff_unavailable
   dmr_same_native_endpoint "$CFG_FILE" "$runtime" && dmr_same_native_endpoint "$runtime" "$m17_cfg" &&
     dmr_same_private_nodes "$runtime" "$m17_cfg" || dmr_handoff_unavailable

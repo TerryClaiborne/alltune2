@@ -129,7 +129,7 @@ parts = raw.rsplit(' ', 1)
 if len(parts) != 2:
     raise SystemExit("Target must be REFLECTOR MODULE, for example M17-432 C")
 designator, module = parts
-if not re.fullmatch(r'M17-[A-Z0-9-]+', designator):
+if not re.fullmatch(r'(M17-[A-Z0-9-]+|URF[A-Z0-9]{3}|VEX[A-Z0-9]{2,5})', designator):
     raise SystemExit("Invalid M17 reflector designator")
 if not re.fullmatch(r'[A-Z]', module):
     raise SystemExit("Invalid M17 module")
@@ -190,7 +190,22 @@ def lookup(data):
         raise ValueError(f"Reflector {designator} was not found uniquely in M17Hosts.json")
     row = matches[0]
     modules = row.get("modules", [])
-    if not isinstance(modules, (list, str)) or module not in [str(x).upper() for x in modules]:
+    # URFD publishes module objects; an empty URFD list means unknown,
+    # not a promise that every module is enabled. Require an explicit module
+    # from the operator and let the real reflector accept or reject it.
+    if isinstance(modules, str):
+        advertised = list(modules.upper())
+    elif isinstance(modules, list):
+        advertised = []
+        for entry in modules:
+            value = entry.get("module") if isinstance(entry, dict) else entry
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Z]", value.upper()):
+                raise ValueError(f"Invalid module metadata for {designator}")
+            advertised.append(value.upper())
+    else:
+        raise ValueError(f"Invalid module metadata for {designator}")
+    unknown_urf = designator.startswith("URF") and modules == []
+    if module not in advertised and not unknown_urf:
         raise ValueError(f"Module {module} is not advertised by {designator}")
     host = row.get("dns") or row.get("ipv4")
     port = row.get("port")
@@ -406,6 +421,11 @@ resolve_requested_target(){
      target="M17-M17#"
    else
      IFS=$'\t' read -r target host port module <<<"$resolved"
+     # Legacy URFD routes voice using the 9-character reflector/module
+     # destination. Preserve @ALL for ordinary M17 and trial VEX operation.
+     if [[ "$target" == URF* ]]; then
+       printf -v destination '%-8s%s' "${target% *}" "$module"
+     fi
    fi
 
    [[ -n "$target" ]] || {

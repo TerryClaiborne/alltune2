@@ -2,7 +2,7 @@
 
 AllTune2 is a web dashboard for **AllStarLink 3**, BrandMeister, TGIF, M17, IPSC3, YSF, D-Star, P25, NXDN and EchoLink. Connect to digital networks, change talkgroups, manage Favorites and view connection status in one place.
 
-The eight digital networks use native backends. **DVSwitch is not required for those connections.** AllStarLink 3 and an existing private digital-audio endpoint are still required.
+All eight digital networks use independent native backends. **AllTune2 does not require DVSwitch, Analog_Bridge or MMDVM_Bridge to operate.** AllStarLink 3 and an existing private digital-audio endpoint are still required.
 
 <p align="center"><a href="screenshot.png"><img src="screenshot.png" alt="AllTune2 dark dashboard" width="850"></a></p>
 <p align="center"><em>Dark dashboard</em></p>
@@ -81,7 +81,7 @@ For access from outside your home network, use a VPN such as Tailscale, or HTTPS
 | Network | What to enter |
 |---|---|
 | BrandMeister / TGIF / IPSC3 | Talkgroup number or a saved Favorite. For a BrandMeister private call, append `#` to the DMR ID. |
-| M17 | Reflector and module. |
+| M17 | Reflector and module, such as `M17-432 H`, `URF307 A`, `URF587 C` or `VEXJET A`. For the M17 Parrot, enter `M17-M17#`. |
 | YSF / FCS | Reflector number such as `00074`, or an FCS room such as `FCS00106`. |
 | D-Star | REF, XRF, DCS or XLX reflector and module. |
 | P25 / NXDN | Reflector talkgroup. |
@@ -95,6 +95,8 @@ For access from outside your home network, use a VPN such as Tailscale, or HTTPS
 Use **Favorites** to save your frequently used networks and nodes. Your private Favorites are kept in `data/favorites.txt` and preserved during normal updates.
 
 ## Reflector host lists
+
+M17D resolves M17, URF and VEX reflector names using the [M17 Project directory](https://m17-project.github.io/hostfiles/M17Hosts.json). Use a listed IPv4-capable reflector and a module supported by its operator. Availability and permitted modules depend on the reflector; IPv6-only reflectors and arbitrary manual hostnames are not supported by this release.
 
 Setup maintains P25, NXDN, YSF, FCS and D-Star reflector lists, using valid local lists first and preserving the last good copy. On a system without existing lists, some reflector directories may be unavailable until an appropriate HTTPS mirror is configured. Missing optional directories do not prevent normal installation or updating.
 

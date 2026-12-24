@@ -2717,7 +2717,7 @@
             },
             M17: {
                 name: 'M17',
-                target: 'an M17 reflector/module such as M17-432 H, or M17-M17# for the Parrot test',
+                target: 'a reflector and module such as M17-432 H (M17), URF307 A or URF587 C (URF), or VEXJET A (VEX). For the Parrot test, enter M17-M17#',
                 extra: ' Parrot uses module Z internally and the special #PARROT destination; module Z itself is not the parrot. With Transceive, audio is exchanged with the private digital link. Local Monitor receives from that link without transmitting to it. Other connected links retain their own selected modes.',
                 disconnect: 'Disconnect stops the current M17 connection.',
             },
