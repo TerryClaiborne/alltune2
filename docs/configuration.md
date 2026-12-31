@@ -494,7 +494,9 @@ sudo /var/www/html/alltune2/setup_alltune2.sh --disable-host-updates
 ## Setup notes
 
 - **First install or repair:** Run `sudo /var/www/html/alltune2/setup_alltune2.sh`. For the traditional update, use `git pull origin main` in `/var/www/html/alltune2`, then run normal setup as shown in the README. The optional protected update is described below.
-- **Existing ASL3 node:** Setup reads the existing `rpt.conf` to verify your private audio endpoint. It never changes ASL3 configuration or restarts Asterisk. If the endpoint cannot be identified safely, setup stops and explains the problem.
+- **Existing ASL3 node:** Setup reads the existing `rpt.conf` and included configuration files to verify your private audio endpoint. It accommodates repeated unrelated sections (for example, custom function definitions), inherited templates and supported local node-route syntax. It never changes ASL3 configuration or restarts Asterisk. A missing or genuinely conflicting audio endpoint still prevents setup from proceeding.
+- **Private INI preservation:** Already-valid configuration files are retained byte-for-byte when no migration is needed. Older files may still require migration or missing defaults.
+- **Upgrading from v1.81.6 or earlier:** If the installed setup rejects a working private audio endpoint, use the normal Git pull followed by setup shown in the README. This obtains the corrected installer before its endpoint checks run; an older local installer cannot be corrected before it executes.
 - **Older DVSwitch systems:** If verified `analog_bridge.service` owns the private audio port, setup may stop and disable that service after checking systemd dependencies. It does not automatically retire the other three legacy DVSwitch services. If another program still uses Analog Bridge, check that dependency **before updating**. AllTune2 does not uninstall DVSwitch or edit its configuration.
 - **If installation fails:** Save the error and protected recovery directory printed by setup; do not repeatedly rerun a failed installation.
 
