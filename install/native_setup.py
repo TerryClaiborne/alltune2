@@ -3,7 +3,7 @@
 No RF operations, no bridge INI edits, no runtime API changes.
 """
 import argparse, base64, contextlib, ctypes, fcntl, grp, hashlib, importlib.util, json
-import io, ipaddress, os, pwd, re, secrets, shutil, signal, stat, struct, subprocess, sys, tempfile, time
+import glob, io, ipaddress, os, pwd, re, secrets, shutil, signal, stat, struct, subprocess, sys, tempfile, time
 from pathlib import Path
 
 APP=Path('/var/www/html/alltune2')
@@ -163,15 +163,27 @@ def plan_endpoint(root,work,options,m):
     args=['/bin/bash','-c','source "$1"; shift; private_audio_plan "$@"','setup',
           (getattr(options,'update_source',None) or root)/'bin/alltune2-private-link.sh','plan',RPT,'--installer-plan',work/'rpt.candidate']
     values=m.flat_values((root/'config.ini').read_text()) if (root/'config.ini').exists() else {}
+    need(isinstance(values,dict) or values==[], 'Invalid main configuration syntax')
+    if values==[]:values={}
     for key,opt in [('MYNODE','--main'),('DVSWITCH_NODE','--private')]:
-        if str(values.get(key,'')).isdigit():args.extend([opt,values[key]])
-    try:ep=json.loads(cmd(*args))
-    except RuntimeError:
-        raise RuntimeError(
-            'No uniquely verified existing ASL3 private audio endpoint. '
-            'AllTune2 only reads ASL3 configuration; it does not create nodes, '
-            'modify rpt.conf, or restart Asterisk. No installation changes made.'
-        ) from None
+        value=str(values.get(key,''))
+        if m.provisioning_placeholder(value):continue
+        need(re.fullmatch(r'[1-9][0-9]{0,8}',value) is not None,
+             'Invalid '+key+' in AllTune2 config.ini; use the existing ASL3 node number')
+        args.extend([opt,value])
+    # The helper emits bounded, fixed diagnostic text, never configuration
+    # values. Do not replace that reason with a generic uniqueness failure.
+    try:
+        r=subprocess.run(list(map(str,args)),text=True,capture_output=True,timeout=60,check=False,
+                         env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','HOME':'/root','PYTHONDONTWRITEBYTECODE':'1'})
+    except subprocess.TimeoutExpired:
+        raise RuntimeError('ASL3 endpoint verification timed out; no ASL3 configuration changed.') from None
+    if r.returncode:
+        lines=r.stderr.splitlines()
+        reason=lines[0][7:] if len(lines)==1 and re.fullmatch(r'ERROR: [A-Za-z0-9 .,;:_()\[\]/-]{1,220}',lines[0]) else 'Endpoint verifier failed; private diagnostic content suppressed'
+        raise RuntimeError('ASL3 private audio endpoint: '+reason+'. AllTune2 does not modify ASL3 configuration or restart Asterisk.') from None
+    try:ep=json.loads(r.stdout)
+    except ValueError:raise RuntimeError('Invalid ASL3 endpoint verifier response') from None
     need(ep['action']=='reuse-existing',
          'Unrecognized ASL3 endpoint proposal rejected; no ASL3 files may be changed')
     need(not (work/'rpt.candidate').exists(),
@@ -183,6 +195,8 @@ def ep_tuple(ep):return ep['main'],ep['private'],ep['backend_listen'],ep['asteri
 def check_plan(ep):
     for name,digest in ep['source_hashes'].items():
         p=Path(name);need(p.resolve()==p and p.is_file() and sha(p.read_bytes())==digest,'ASL configuration changed during setup')
+    for pattern,expected in ep.get('include_patterns',{}).items():
+        need(sorted(glob.glob(pattern))==expected,'ASL configuration include set changed during setup')
 
 def links_idle(root,nodes):
     # A failed observation may mean an active link or an unavailable/invalid

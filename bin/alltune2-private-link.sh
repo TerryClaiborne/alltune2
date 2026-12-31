@@ -116,163 +116,201 @@ def numeric(value, maximum=999999999):
     return str(value)
 
 class Rpt:
-    # Conservative subset of ASL3 configuration syntax. Never execute #exec.
-    # Unknown syntax affecting section selection or includes fails closed.
-    def __init__(self, path, override=None):
-        self.path=Path(path).absolute(); self.root=self.path.parent.resolve(); self.sections={}; self.parents={}; self.templates=set(); self.seen=set(); self.files={}; self.headers={}; self.current=None
-        self.read(self.path, [], override)
-        need('nodes' in self.sections and 'nodes' not in self.templates, 'Missing local [nodes] section')
-        need(not self.parents.get('nodes'), 'Inherited local node routes require explicit review')
-    def read(self,path,stack,override):
-        path=Path(path).absolute(); resolved=path.resolve()
-        need(resolved==path and resolved.is_relative_to(self.root) and path.is_file(), 'Unsupported or unsafe configuration include')
-        need(resolved not in stack and resolved not in self.seen and len(stack)<12 and len(self.seen)<128, 'Repeated, recursive or excessive configuration includes')
-        self.seen.add(resolved)
-        raw=override if path==self.path and override is not None else path.read_bytes()
-        need(len(raw)<=2_000_000 and b'\0' not in raw, 'Unsupported configuration size or encoding')
+    """Read only the ASL3 configuration evidence needed for an audio endpoint.
+
+    Categories remain separate, in include/definition order. Asterisk permits
+    repeated names (e.g. function tables); only competing audio definitions
+    can invalidate an endpoint. Never execute directives or rewrite a file.
+    """
+    FIELDS=frozenset(('rxchannel','nodes','idrecording','idtalkover'))
+    def __init__(self,path):
+        self.path=Path(path).absolute();self.root=self.path.parent.resolve()
+        self.sections={};self.files={};self.include_patterns={};self.current=None;self.read_count=0
+        self.read(self.path,[])
+    @staticmethod
+    def is_node(name):
+        return re.fullmatch(r'[1-9][0-9]{0,8}',name) is not None
+    @staticmethod
+    def lines(raw):
+        # Asterisk block comments may contain otherwise valid node stanzas.
+        depth=0
+        for line in raw.decode('utf-8-sig').splitlines():
+            text='';i=0
+            while i<len(line):
+                if depth:
+                    if line.startswith(';--',i) and not line.startswith(';---',i):depth+=1;i+=3
+                    elif line.startswith('--;',i):depth-=1;i+=3
+                    else:i+=1
+                elif line.startswith(';--',i) and not line.startswith(';---',i):depth+=1;i+=3
+                elif line.startswith(r'\;',i):text+=';';i+=2
+                elif line[i]==';':break
+                else:text+=line[i];i+=1
+                need(depth<=128,'Excessive nested configuration comments')
+            if text.strip():yield text.strip()
+        need(depth==0,'Unterminated configuration block comment')
+    def read(self,path,stack):
+        path=Path(path).absolute();resolved=path.resolve()
+        need(resolved==path and resolved.is_relative_to(self.root) and path.is_file(),'Unsupported or unsafe configuration include')
+        self.read_count+=1
+        need(resolved not in stack and len(stack)<12 and self.read_count<=128,'Recursive or excessive configuration includes')
+        raw=path.read_bytes();need(len(raw)<=2_000_000 and b'\0' not in raw,'Unsupported configuration size or encoding')
+        need(path not in self.files or self.files[path]==raw,'Configuration include changed during discovery')
         self.files[path]=raw
-        for i,line in enumerate(raw.decode('utf-8').splitlines(keepends=True)):
-            text=line.split(';',1)[0].strip()
-            if not text: continue
+        # Includes start in the most recent global category, but Asterisk
+        # resumes the containing file's own category after the include.
+        current=self.current
+        for text in self.lines(raw):
             if text.startswith('#'):
-                match=re.fullmatch(r'#(tryinclude|include)\s+(?:"([^"\n]+)"|([^\s"<>]+))',text,re.I)
+                match=re.fullmatch(r'#(tryinclude|include)\s+(?:"([^"\n]+)"|<([^<>\n]+)>|([^\s"<>]+))',text,re.I)
                 need(match is not None,'Unsupported configuration directive (no execution permitted)')
-                pattern=match[2] or match[3]; p=Path(pattern)
-                if p.is_absolute(): base=p
-                else: base=self.root/p
-                need('..' not in p.parts and base.is_relative_to(self.root), 'Include outside configuration directory')
+                p=Path(next(x for x in match.groups()[1:] if x is not None));base=p if p.is_absolute() else self.root/p
+                need('..' not in p.parts and base.is_relative_to(self.root),'Include outside configuration directory')
                 matches=sorted(glob.glob(str(base)))
+                need(str(base) not in self.include_patterns or self.include_patterns[str(base)]==matches,'Configuration include set changed during discovery')
+                self.include_patterns[str(base)]=matches
                 need(matches or match[1].lower()=='tryinclude','Required configuration include missing')
-                for file in matches: self.read(Path(file),stack+[resolved],override)
+                for file in matches:self.read(Path(file),stack+[resolved])
                 continue
             if text.startswith('['):
                 m=re.fullmatch(r'\[([^\]\n]+)\]\s*(?:\(([^()]+)\))?',text)
                 need(m is not None,'Unsupported configuration section syntax')
-                name=m[1].strip().lower(); opt=(m[2] or '').strip().lower()
+                name=m[1].strip().lower();opt=(m[2] or '').strip()
                 need(bool(name),'Empty configuration section')
-                if opt=='+':
-                    need(name in self.sections,'Extension of unknown configuration section')
+                options=[x.strip() for x in opt.split(',')] if opt else []
+                need(all(options) and len(options)<=32,'Invalid configuration template options')
+                # Ordinary section additions target the first visible match;
+                # template additions can explicitly include templates. Do not
+                # guess the target of an unsupported qualified extension.
+                if options and options[0].startswith('+'):
+                    selector=options[0][1:].strip()
+                    if selector.startswith('&'):selector=selector[1:].strip()
+                    matches=self.sections.get(name,[])
+                    if selector.lower()=='templates=include':pass
+                    elif selector.lower()=='templates=restrict':matches=[c for c in matches if c['template']]
+                    elif not selector:matches=[c for c in matches if not c['template']]
+                    else:
+                        # An unsupported qualifier may select any matching
+                        # category; defer ambiguity to endpoint fields only.
+                        need(bool(matches),'Extension of unknown configuration section')
+                        current=self.current={'uncertain':tuple(matches)}
+                        for parent in (x.lower() for x in options[1:] if x!='!'):
+                            bases=self.sections.get(parent,[])
+                            need(bool(bases),'Unknown inherited category in qualified extension')
+                            for cat in matches:
+                                for k in self.effective(bases[0]):cat['local'][k]=None
+                        if '!' in options:
+                            raise PlanError('Unsupported qualified template extension')
+                        continue
+                    need(bool(matches),'Extension of unknown configuration section')
+                    current=self.current=matches[0]
+                    options=options[1:]
+                    if '!' in options:current['template']=True
                 else:
-                    need(name not in self.sections,'Duplicate configuration section')
-                    self.sections[name]={}; self.headers[name]=(path,i)
-                    options=opt.split(',') if opt else []
-                    need(all(x and x==x.strip() for x in options),'Invalid template option spacing or empty option')
-                    need(len(options)==len(set(options)) and len(options)<=32,'Repeated or excessive template options')
-                    if '!' in options: self.templates.add(name)
-                    parents=[x for x in options if x!='!']
-                    need(all(re.fullmatch(r'[a-z0-9_.-]+',x) for x in parents),'Unsupported template option')
-                    # Asterisk copies categories at the point of inheritance.
-                    # A parent may be an ordinary category, not only a template.
-                    need(all(x!=name and x in self.sections for x in parents),'Unknown or recursive inherited category')
-                    self.parents[name]=tuple(self.values(x) for x in parents)
-                self.current=name; continue
-            # Only keys relevant to node discovery are interpreted. Other ASL
-            # function and event definitions can legitimately repeat keys.
+                    current=self.current={'template':'!' in options,'values':{},'local':{}}
+                    self.sections.setdefault(name,[]).append(current)
+                for parent in (x.lower() for x in options if x!='!'):
+                    # Asterisk copies the first matching category at the
+                    # point of inheritance (templates or ordinary sections).
+                    # Keep copies; later edits to a parent are not retroactive.
+                    matches=self.sections.get(parent,[])
+                    need(parent!=name and matches,'Unknown or recursive inherited category')
+                    inherited=self.effective(matches[0])
+                    for k,v in inherited.items():
+                        d=current['values']
+                        d[k]=None if k in d and d[k]!=v else v
+                continue
             m=re.fullmatch(r'([^=]+?)\s*=>?\s*(.*)',text)
-            if not m or self.current is None: continue
-            key=m[1].strip().lower(); value=m[2].strip()
-            if self.current=='nodes' and key.isdecimal() or key in ('rxchannel','startup_macro','connpgm','discpgm','events','scheduler','idrecording','idtalkover','statpost_program','statpost_url'):
-                d=self.sections[self.current]; need(key not in d,'Duplicate relevant configuration key'); d[key]=value
-    def values(self,name,stack=()):
-        need(name in self.sections and name not in stack,'Missing or recursive node template')
-        result={}
-        # Keep all conflicting inherited scalar observations until an explicit
-        # local override resolves them. Never guess an audio endpoint from
-        # conflicting parent values. Other (non-endpoint) fields are retained
-        # for the existing proposal safety checks.
-        for parent in self.parents.get(name, ()):
-            for key,value in parent.items():
-                if key in result and result[key]!=value:
-                    result[key]=None
-                else:
-                    result[key]=value
-        result.update(self.sections[name]); return result
+            if not m or current is None:continue
+            key=m[1].strip().lower();value=m[2].strip()
+            if key.startswith('\\'):key=key[1:]
+            append=key.endswith('+')
+            if append:key=key[:-1].strip()
+            if key not in self.FIELDS and not key.isascii():continue
+            if key not in self.FIELDS and not key.isdecimal():continue
+            if 'uncertain' in current:
+                for cat in current['uncertain']:cat['local'][key]=None
+                continue
+            d=current['local']
+            if append:
+                # Asterisk supports +=; never guess a constructed endpoint.
+                d[key]=None
+            else:d[key]=None if key in d and d[key]!=value else value
+    @staticmethod
+    def effective(cat):
+        return {**cat['values'],**cat['local']}
+    def values(self,name):
+        active=[c for c in self.sections.get(name,[]) if not c['template']]
+        need(len(active)==1,'Duplicate or missing active local node definition')
+        return self.effective(active[0])
+    def channels(self):
+        channels={}
+        for n,cats in self.sections.items():
+            if not self.is_node(n) or not any(not c['template'] for c in cats):continue
+            channels[n]=self.values(n).get('rxchannel','')
+        need(all(v is not None for v in channels.values()),'Conflicting configured node audio endpoints')
+        return channels
     def station_callsign(self,node):
-        # An explicit CW ID is usable station evidence; a sound filename,
-        # default NOTSET value or conflicting IDs are not station identities.
-        calls=set()
+        calls=set();values=self.values(node)
         for key in ('idrecording','idtalkover'):
-            value=self.values(node).get(key)
-            if value is None and key in self.values(node): return None
+            value=values.get(key)
+            if value is None and key in values:return None
             m=re.fullmatch(r'\|i([A-Z0-9]{3,8})',value or '',re.I)
             if m:
                 call=m[1].upper()
-                if any(c.isdigit() for c in call) and any(c.isalpha() for c in call) and call not in ('N0CALL','TEST01'):
-                    calls.add(call)
+                if any(c.isdigit() for c in call) and any(c.isalpha() for c in call) and call not in ('N0CALL','TEST01'):calls.add(call)
         return next(iter(calls)) if len(calls)==1 else None
-
-    def route(self,node):
-        val=self.values('nodes').get(node,''); need(val is not None,'Conflicting inherited local node route')
-        m=re.fullmatch(r'radio@127\.0\.0\.1(?::([0-9]+))?/'+node+r',NONE',val,re.I)
-        need(m is not None,'Selected node has no verified local route')
-        return numeric(m[1],65535) if m[1] else None
-    def channels(self):
-        channels={n:self.values(n).get('rxchannel','') for n in self.sections if re.fullmatch(r'[1-9][0-9]{0,8}',n) and n not in self.templates}
-        need(all(v is not None for v in channels.values()),'Conflicting inherited node audio endpoints')
-        return channels
+    def route(self,node,from_node=None):
+        # ASL3 permits a custom route table via the node's 'nodes' setting.
+        table=self.values(from_node or node).get('nodes','nodes')
+        need(table is not None,'Conflicting inherited local node route table')
+        cats=[c for c in self.sections.get(table.strip().lower(),[]) if not c['template']]
+        need(bool(cats),'Missing selected local node route table')
+        vals=[self.effective(c).get(node,'') for c in cats]
+        # Accept normal ASL3 route flags and harmless comma whitespace.
+        ports=[]
+        for val in vals:
+            need(val is not None,'Conflicting configured local node route')
+            m=re.fullmatch(r'radio@127\.0\.0\.1(?::([0-9]+))?/'+node+r'\s*,\s*(?:NONE|NO)',val,re.I)
+            need(m is not None,'Selected node has no verified local loopback route')
+            ports.append(numeric(m[1],65535) if m[1] else None)
+        need(all(p==ports[0] for p in ports),'Conflicting configured local node route')
+        return ports[0]
     def usrp(self,node):
-        val=self.channels().get(node,''); m=re.fullmatch(r'USRP/127\.0\.0\.1:([0-9]+):([0-9]+)',val,re.I)
+        val=self.channels().get(node,'');m=re.fullmatch(r'USRP/127\.0\.0\.1:([0-9]+):([0-9]+)',val,re.I)
         need(m is not None,'Selected private node has no explicit loopback USRP endpoint')
-        listen,peer=(numeric(v,65535) for v in m.groups()); need(listen!=peer,'USRP ports must be distinct'); return listen,peer
+        listen,peer=(numeric(v,65535) for v in m.groups());need(listen!=peer,'USRP ports must be distinct');return listen,peer
     def collisions(self,private,listen,peer):
         for n,channel in self.channels().items():
-            if n==private or not channel.lower().startswith('usrp/'): continue
+            if n==private or not channel.lower().startswith('usrp/'):continue
             m=re.fullmatch(r'USRP/[^:]+:([0-9]+):([0-9]+)',channel,re.I)
             need(m is not None,'Other USRP endpoint format is unsupported; collision check unavailable')
             need(not ({int(listen),int(peer)} & {int(m[1]),int(m[2])}),'USRP port conflicts with another configured node')
     def main_node(self,requested=None):
-        candidates=[]
-        for n,ch in self.channels().items():
-            if not ch or ch.lower().startswith('usrp/'): continue
-            try: self.route(n)
-            except PlanError: continue
-            candidates.append(n)
+        possible=[n for n,ch in self.channels().items() if ch and not ch.lower().startswith('usrp/')]
         if requested is not None:
-            n=numeric(requested); need(n in candidates,'Selected main node is not a verified non-USRP local node'); return n
-        need(len(candidates)==1,'Main node selection required (none or multiple eligible local nodes)'); return candidates[0]
+            n=numeric(requested)
+            need(n in possible,'Selected main node is not a verified non-USRP local node');return n
+        need(bool(possible),'No existing non-USRP main node found')
+        need(len(possible)==1,'Main node selection required: set MYNODE in AllTune2 config.ini')
+        return possible[0]
     def existing_private(self,requested=None):
         if requested is not None:
-            n=numeric(requested); self.usrp(n); self.route(n); return n
-        candidates=[]
-        for n,ch in self.channels().items():
-            # A public USRP node or a node-number extension must never be
-            # automatically repurposed. Explicit selection is necessary.
-            if not 1000<=int(n)<=1999 or not ch.lower().startswith('usrp/'): continue
-            try: self.route(n); self.usrp(n)
-            except PlanError: continue
-            candidates.append(n)
-        need(len(candidates)==1,'Private node selection required (none or multiple eligible USRP nodes)'); return candidates[0]
+            n=numeric(requested);self.usrp(n);return n
+        possible=[n for n,ch in self.channels().items() if 1000<=int(n)<=1999 and ch.lower().startswith('usrp/')]
+        need(bool(possible),'No existing private USRP node found; configure one through ASL3')
+        need(len(possible)==1,'Private node selection required: set DVSWITCH_NODE in AllTune2 config.ini')
+        self.usrp(possible[0]);return possible[0]
 
 def plan(path,main=None,private=None,listen=None,peer=None,create=False,*,rpt=None):
-    rpt=Rpt(path) if rpt is None else rpt; main=rpt.main_node(main); mainport=rpt.route(main)
-    if not create:
-        private=rpt.existing_private(private); actual=rpt.usrp(private); rpt.route(private)
-        need(main!=private,'Main and private nodes must differ')
-        need((listen is None or numeric(listen,65535)==actual[0]) and (peer is None or numeric(peer,65535)==actual[1]),'Configured audio endpoints differ from selected private node')
-        listen,peer=actual; rpt.collisions(private,listen,peer); candidate=None
-    else:
-        # A plan, never an applied change. A new ID and pair of ports must
-        # be explicitly supplied. No user identity or endpoint is invented.
-        need(private is not None and listen is not None and peer is not None,'New private node and both ports must be explicitly selected')
-        private=numeric(private); listen=numeric(listen,65535); peer=numeric(peer,65535)
-        need(1000<=int(private)<=1999 and private!=main,'New node must be a distinct four-digit private node (1000–1999)')
-        need(private not in rpt.sections and private not in rpt.sections['nodes'],'Requested private node number already configured')
-        need(listen!=peer,'USRP ports must be distinct'); rpt.collisions(private,listen,peer)
-        need('node-main' in rpt.templates,'ASL3 node-main template missing; cannot prepare a new node')
-        need(rpt.headers['nodes'][0]==rpt.path,'Included [nodes] section requires manual transaction planning')
-        # Do not inherit explicit automatic connection hooks. A proposed
-        # stanza still needs live ASL3 validation and explicit approval.
-        defaults=rpt.values('node-main')
-        need(not any(defaults.get(k,'') is None or defaults.get(k,'').strip() for k in ('startup_macro','connpgm','discpgm','statpost_program','statpost_url')),'Template contains automatic actions; cannot safely plan a new private node')
-        raw=rpt.files[rpt.path]; nl=b'\r\n' if b'\r\n' in raw else b'\n'; lines=raw.splitlines(keepends=True); insert=rpt.headers['nodes'][1]+1
-        need(lines[insert-1].endswith(b'\n'),'Malformed nodes header')
-        addr='127.0.0.1'+(':'+mainport if mainport else '')
-        lines.insert(insert,f'{private} = radio@{addr}/{private},NONE ; AllTune2 private audio'.encode()+nl)
-        stanza=f'\n; AllTune2 proposed private audio node\n[{private}](node-main)\nrxchannel = USRP/127.0.0.1:{listen}:{peer}\nduplex = 0\nlinktolink = no\nhangtime = 0\nalthangtime = 0\n'
-        candidate=b''.join(lines); candidate+=b'' if candidate.endswith(b'\n') else nl; candidate+=stanza.encode().replace(b'\n',nl)
-        check=Rpt(path,candidate); need(check.usrp(private)==(listen,peer) and check.route(private)==mainport,'Proposed private node failed validation')
-        need(all(check.values(n)==rpt.values(n) for n in rpt.channels()),'Proposal would change an existing node')
-    return {'main':main,'private':private,'host':'127.0.0.1','backend_listen':int(listen),'asterisk_listen':int(peer),'action':'propose-new' if create else 'reuse-existing','rpt_sha256':hashlib.sha256(rpt.files[rpt.path]).hexdigest(),'included_files':len(rpt.files)-1,'candidate_sha256':hashlib.sha256(candidate).hexdigest() if candidate else None,'live_socket_verification_required':True},candidate
+    need(not create,'Private ASL3 node provisioning prohibited; existing nodes only')
+    rpt=Rpt(path) if rpt is None else rpt;main=rpt.main_node(main)
+    private=rpt.existing_private(private);actual=rpt.usrp(private)
+    need(main!=private,'Main and private nodes must differ')
+    # Both directions must be verified against the applicable route tables.
+    rpt.route(private,from_node=main);rpt.route(main,from_node=private)
+    need((listen is None or numeric(listen,65535)==actual[0]) and (peer is None or numeric(peer,65535)==actual[1]),'Configured audio endpoints differ from selected private node')
+    listen,peer=actual;rpt.collisions(private,listen,peer)
+    return {'main':main,'private':private,'host':'127.0.0.1','backend_listen':int(listen),'asterisk_listen':int(peer),'action':'reuse-existing','rpt_sha256':hashlib.sha256(rpt.files[rpt.path]).hexdigest(),'included_files':len(rpt.files)-1,'candidate_sha256':None,'live_socket_verification_required':True},None
 
 BACKENDS={'bmtd':'bmtd/config/bmtd.ini','tgifd':'tgif/config/tgifd.ini','ipsc3d':'ipsc3/config/ipsc3d.ini','m17d':'m17d/config/m17d.ini','p25d':'p25d/config/p25d.ini','nxdnd':'nxdnd/config/nxdnd.ini','ysfd':'ysfd/config/ysfd.ini','dstard':'dstard/config/dstard.ini'}
 
@@ -315,33 +353,10 @@ def cli():
     need(a.app_root is None or a.mode=='plan','Application root is only supported in plan mode')
     need(not a.station or a.mode=='plan','Station discovery is only supported in plan mode')
     if a.mode=='tuple':
-        need(a.private is not None and not a.create,'Explicit private node required'); r=Rpt(a.rpt); n=r.existing_private(a.private); listen,peer=r.usrp(n); r.collisions(n,listen,peer); print('127.0.0.1\t'+listen+'\t'+peer); return
+        need(a.private is not None and not a.create,'Explicit private node required'); r=Rpt(a.rpt); n=r.existing_private(a.private); r.route(n,from_node=a.main); listen,peer=r.usrp(n); r.collisions(n,listen,peer); print('127.0.0.1\t'+listen+'\t'+peer); return
     if a.mode=='verify':
         need(all(v is not None for v in (a.main,a.private,a.listen,a.peer)) and not a.create,'Explicit existing endpoint required')
     rpt=Rpt(a.rpt)
-    if a.auto_create:
-        need(a.mode=='plan' and a.installer_plan is not None and not a.create and not any((a.private,a.listen,a.peer)), 'Automatic creation is only available to normal setup without a configured private node')
-        channels=rpt.channels()
-        # Only a single verified local main node with no other local audio
-        # channel is eligible. Ambiguous or existing USRP topologies are never
-        # repurposed automatically.
-        if len(channels)==1:
-            main=rpt.main_node(a.main)
-            need(main in channels,'Local main node unverified')
-            reserved=set(rpt.sections)|set(rpt.values('nodes'))
-            private=next((str(n) for n in range(1999,999,-1) if str(n) not in reserved),None)
-            need(private is not None,'No unused local private node number')
-            import socket
-            # Verify a candidate loopback pair now; setup verifies the full
-            # UDP inventory again immediately before installing the stanza.
-            for offset in range(32):
-                pair=(34001+offset,32001+offset)
-                try:
-                    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as first, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as second:
-                        first.bind(('127.0.0.1',pair[0]));second.bind(('127.0.0.1',pair[1]))
-                except OSError:continue
-                a.private=private;a.listen=str(pair[0]);a.peer=str(pair[1]);a.create=True;break
-            need(a.create,'No available private USRP port pair; specify an explicit pair')
     result,candidate=plan(a.rpt,a.main,a.private,a.listen,a.peer,a.create,rpt=rpt)
     if a.installer_plan is not None:
         import os, stat
@@ -352,9 +367,7 @@ def cli():
         result['station_callsign']=rpt.station_callsign(result['main'])
         result['local_nodes']=sorted(rpt.channels())
         result['source_hashes']={str(p):hashlib.sha256(raw).hexdigest() for p,raw in rpt.files.items()}
-        if candidate is not None:
-            with dest.open('xb') as f:
-                os.fchmod(f.fileno(),0o600); f.write(candidate); f.flush(); os.fsync(f.fileno())
+        result['include_patterns']=rpt.include_patterns
 
     if a.mode=='verify': return
     if a.mode=='discover': need(not a.create,'Discovery cannot propose a new node'); print(result['main']+'\t'+result['private'])
