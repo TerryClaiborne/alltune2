@@ -1236,7 +1236,7 @@ def rollback(m,b,j):
     uninstalling=j.get('operation')=='uninstall'
     if uninstalling and exists(b/'original'):
         need(not exists(APP),'A new application exists; refusing to overwrite it during uninstall recovery')
-        verify_uninstall_archive(b,b/'original',j)
+        verify_uninstall_recovery_archive(b,j)
     if uninstalling and j['phase']=='uninstalled':need(exists(b/'original'),'Uninstall recovery tree missing')
     if uninstalling and j['phase']=='restoring-uninstall' and not exists(b/'original'):
         # Recovery can itself be interrupted after moving the protected tree
@@ -1822,10 +1822,60 @@ def archive_digest(path):
     with path.open('rb') as f:return hashlib.file_digest(f,'sha256').hexdigest()
 
 
+def uninstall_tar(backup,root,mode):
+    # Tar's comparison differences are written to stdout, not necessarily
+    # stderr. Retain both privately rather than hiding the reason for failure.
+    a=backup/'application.tar'
+    args=['/bin/tar','--acls','--xattrs','--numeric-owner',mode,str(a),'-C',str(root)]
+    if mode=='-cpf':args.append('.')
+    try:
+        result=subprocess.run(args,capture_output=True,timeout=300,check=False,
+                              env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C','HOME':'/root'})
+    except subprocess.TimeoutExpired as exc:
+        output=(exc.stdout or b'')+b'\n'+(exc.stderr or b'');reason='timed out'
+    else:
+        if result.returncode==0:return
+        output=result.stdout+b'\n'+result.stderr;reason='exit '+str(result.returncode)
+    with tempfile.NamedTemporaryFile(prefix='archive-failure-',suffix='.log',dir=backup,delete=False) as f:
+        f.write(output);f.flush();os.fsync(f.fileno());detail=f.name
+    raise RuntimeError('Uninstall archive '+('creation' if mode=='-cpf' else 'comparison')+
+                       ' failed ('+reason+'); protected details: '+detail)
+
+
 def verify_uninstall_archive(backup,root,j):
     a=backup/'application.tar'
     need(a.is_file() and a.resolve()==a and archive_digest(a)==j.get('application_sha256'),'Uninstall archive checksum mismatch')
-    cmd('/bin/tar','--acls','--xattrs','--numeric-owner','-df',a,'-C',root,timeout=300)
+    uninstall_tar(backup,root,'-df')
+
+
+def verify_uninstall_recovery_archive(b,j):
+    # The durable journal can precede an interrupted archive operation. The
+    # original complete directory has not been deleted or copied over. Its
+    # device, inode and Git HEAD must already match verify_recovery_tree().
+    # Old journals and successfully archived trees retain strict verification.
+    if j.get('uninstall_archive_pending') is True:
+        need(j['phase'] in ('swapping','recovering','restoring-uninstall'),
+             'Unexpected incomplete uninstall archive state')
+        return
+    verify_uninstall_archive(b,b/'original',j)
+
+
+def protect_uninstall_tree(m,b,j):
+    # Isolate the original by same-filesystem rename BEFORE archiving. Live
+    # path log writers/rotation must not invalidate a backup of private data.
+    # No file is deleted or excluded; the exact original remains recoverable
+    # even if tar fails or power is lost before the archive is complete.
+    need(tree_identity(APP)==j['original_tree_identity'] and not exists(APP/'.git/index.lock'),
+         'Application Git revision changed during uninstall')
+    j['phase']='swapping';j['uninstall_archive_pending']=True;journal(m,b,j)
+    original=b/'original'
+    os.rename(APP,original);m.fsync_directory(APP.parent);m.fsync_directory(b)
+    a=b/'application.tar';uninstall_tar(b,original,'-cpf')
+    with a.open('rb') as f:os.fsync(f.fileno())
+    j['application_sha256']=archive_digest(a)
+    verify_uninstall_archive(b,original,j)
+    m.atomic_bytes(b/'application.tar.sha256',(j['application_sha256']+'  application.tar\n').encode(),0o600,0,0)
+    j['uninstall_archive_pending']=False;journal(m,b,j)
 
 
 def uninstall(m,host):
@@ -1874,18 +1924,10 @@ def uninstall(m,host):
                 if states[u]['load']=='loaded':
                     set_active(u,'inactive');set_enabled(u,'disabled')
             radio_preflight(APP,ep,m)
-            # Archive after idle controllers have stopped, so a final log
-            # flush cannot invalidate the verified backup. No user data or
-            # system integration is removed until this comparison succeeds.
-            a=b/'application.tar';cmd('/bin/tar','--acls','--xattrs','--numeric-owner','-cpf',a,'-C',APP,'.',timeout=300)
-            j['application_sha256']=archive_digest(a);verify_uninstall_archive(b,APP,j)
-            m.atomic_bytes(b/'application.tar.sha256',(j['application_sha256']+'  application.tar\n').encode(),0o600,0,0)
-            # Retain the original entire tree by same-filesystem rename, rather
-            # than recursively deleting user data. Restore from this exact tree.
+            # Keep the intact original in protected recovery before making its
+            # independent archive. Integration remains untouched until verified.
             for name,rec in before.items():need(snapshot(Path(name))==rec,'System integration changed: '+Path(name).name)
-            need(tree_identity(APP)==original_identity and not exists(APP/'.git/index.lock'),'Application Git revision changed during uninstall')
-            j['phase']='swapping';journal(m,b,j);os.rename(APP,b/'original');m.fsync_directory(APP.parent);m.fsync_directory(b)
-            verify_uninstall_archive(b,b/'original',j)
+            protect_uninstall_tree(m,b,j)
         # Remove links and cron before their targets; never change shared sites.
         for name in sorted(before,key=lambda s:('/conf-enabled/' not in s and '/cron.d/' not in s,s)):
             p=Path(name);need(snapshot(p)==before[name],'System integration changed: '+p.name);publish(m,p,None)
