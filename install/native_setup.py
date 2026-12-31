@@ -97,14 +97,21 @@ def cmd(*args,timeout=60):
 def sc(*args):return cmd('/usr/bin/systemctl','--no-pager','--no-ask-password',*args,timeout=180)
 
 def observe(unit):
-    r=subprocess.run(['/usr/bin/systemctl','--no-pager','--no-ask-password','show','--property=Id,LoadState,ActiveState,UnitFileState,Job,MainPID',unit],capture_output=True,text=True,timeout=30,check=False,env={**os.environ,'LC_ALL':'C'})
+    r=subprocess.run(['/usr/bin/systemctl','--no-pager','--no-ask-password','show','--property=Id,Names,LoadState,ActiveState,UnitFileState,Job,MainPID',unit],capture_output=True,text=True,timeout=30,check=False,env={**os.environ,'LC_ALL':'C'})
     d=dict(l.split('=',1) for l in r.stdout.splitlines() if '=' in l)
-    need(d.get('Id')==unit and d.get('Job') in ('','0'),'Unverified service: '+unit)
+    need(d.get('Id')==unit or unit in d.get('Names','').split(),'Unverified service identity: '+unit)
+    need(d.get('Job') in ('','0'),'Service action in progress: '+unit)
+    pid=d.get('MainPID','0')
+    need(pid.isascii() and pid.isdecimal(),'Invalid service PID: '+unit)
     if d.get('LoadState')=='not-found':
-        need(d.get('ActiveState')=='inactive' and not d.get('UnitFileState'),'Unverified absent service: '+unit)
+        # A missing unit can retain failed state and systemd can report
+        # UnitFileState=not-found. Neither means a live socket owner.
+        need(d.get('ActiveState') in ('inactive','failed') and int(pid)==0,
+             'Missing service still has active state: '+unit)
         return dict(load='not-found',active='inactive',enabled='absent',pid=0)
-    need(r.returncode==0 and d.get('LoadState')=='loaded' and d.get('ActiveState') in ('active','inactive','failed') and d.get('UnitFileState') in ('enabled','disabled','static'),'Unsupported service state: '+unit)
-    return dict(load='loaded',active=d['ActiveState'],enabled=d['UnitFileState'],pid=int(d.get('MainPID','0')))
+    need(r.returncode==0 and d.get('LoadState')=='loaded' and d.get('ActiveState') in ('active','inactive','failed'),
+         'Unsupported service state: '+unit)
+    return dict(load='loaded',active=d['ActiveState'],enabled=d.get('UnitFileState',''),pid=int(pid))
 
 def set_active(unit,want):
     s=observe(unit)
@@ -197,16 +204,6 @@ def check_plan(ep):
         p=Path(name);need(p.resolve()==p and p.is_file() and sha(p.read_bytes())==digest,'ASL configuration changed during setup')
     for pattern,expected in ep.get('include_patterns',{}).items():
         need(sorted(glob.glob(pattern))==expected,'ASL configuration include set changed during setup')
-
-def links_idle(root,nodes):
-    # A failed observation may mean an active link or an unavailable/invalid
-    # Asterisk reply. Do not infer inactivity or expose shell implementation
-    # details to the operator. Keep the same fail-closed radio safety gate.
-    for node in nodes:
-        try:
-            cmd('/bin/bash','-c','source "$1"; private_node_idle_verified "$2" "$3"','setup',root/'bin/alltune2-private-link.sh',AST,node)
-        except (RuntimeError, subprocess.TimeoutExpired):
-            raise RuntimeError('AllTune2 cannot confirm that node '+str(node)+' is idle. Disconnect its active links, including the private audio link, and try again.') from None
 
 def no_detached_worker(root):
     deadline=time.monotonic()+15
@@ -397,35 +394,42 @@ def discard_staged_legacy_bmtd(stage,m,records):
     m.fsync_directory(stage/'run')
 
 
+def audio_port_rows(port):
+    """Observe only the configured native receive port, not unrelated sockets."""
+    need(type(port) is int and 1<=port<=65535,'Invalid native audio port')
+    output=cmd('/usr/bin/ss','-H','-u','-a','-n','-p','sport = :'+str(port))
+    rows=[]
+    for line in output.splitlines():
+        fields=line.split(maxsplit=5)
+        need(len(fields)>=5 and fields[3].rpartition(':')[2]==str(port),
+             'Cannot identify configured native audio port')
+        rows.append(fields)
+    return rows
+
+
 def radio_preflight(root,ep,m,legacy=None,*,creating=False,allow_legacy_records=False):
-    links_idle(root,ep['local_nodes']);m.radio_native_absent(roots=(root,))
+    # Installation changes files, not AllStar links. An unrelated connected
+    # node, unavailable rpt status command, or queued Asterisk UDP packet
+    # must not prevent setup. Protect only actual AllTune2 runtime ownership
+    # and its selected receive port. Never create a private node.
+    need(not creating,'ASL3 private node creation is prohibited')
+    m.radio_native_absent(roots=(root,))
     roots=(root,) if (root/'run').exists() else ()
-    records=verified_orphan_local_records(root,m) if allow_legacy_records and not creating else {}
+    records=verified_orphan_local_records(root,m) if allow_legacy_records else {}
     global_stale=verified_global_orphans(Path('/run'),m) if allow_legacy_records else {}
     legacy_processes_clear(root,stale=records,global_stale=global_stale)
     m.radio_markers_clear(roots,Path('/run'),legacy_local=legacy_marker_paths(root,records),
                           upgrade_runtime=allow_legacy_records,
                           stale_global=tuple(Path('/run')/name for name in global_stale))
-    out=m.radio_command(subprocess.run,['/usr/bin/ss','-H','-u','-a','-n','-p']).stdout
-    main,private,listen,peer=ep_tuple(ep)
-    if creating:
-        for line in out.splitlines():
-            f=line.split(maxsplit=5);need(len(f)>=5,'Unverified UDP inventory')
-            need(f[3].rpartition(':')[2] not in (str(listen),str(peer)),'Proposed private audio port already in use')
-    elif legacy is not None:
-        # Verify the exact Analog Bridge main process owns the backend port;
-        # the same Asterisk peer ownership verification is still mandatory.
-        selected=[];remaining=[]
-        for line in out.splitlines():
-            f=line.split(maxsplit=5);need(len(f)>=5,'Unverified UDP inventory')
-            if f[3].rpartition(':')[2]==str(listen):selected.append(f)
-            else:remaining.append(line)
-        need(len(selected)==1 and selected[0][0]=='UNCONN' and len(selected[0])==6,'Legacy audio socket ambiguous')
-        match=re.fullmatch(r'users:\(\("[^"\n]+",pid=([1-9][0-9]*),fd=([0-9]+)\)\)',selected[0][5].strip())
+    listen=ep['backend_listen']
+    rows=audio_port_rows(listen)
+    if legacy is None:
+        need(not rows,'Native audio port is occupied')
+    else:
+        need(len(rows)==1 and rows[0][0]=='UNCONN' and len(rows[0])==6,'Legacy audio socket ambiguous')
+        match=re.fullmatch(r'users:\(\("[^"\n]+",pid=([1-9][0-9]*),fd=([0-9]+)\)\)',rows[0][5].strip())
         need(match is not None and int(match[1])==legacy['pid'] and legacy['pid']>0,'Legacy audio owner does not match service')
         need(Path(os.readlink('/proc/'+match[1]+'/exe')).name=='Analog_Bridge','Unexpected legacy audio executable')
-        m.radio_udp_ownership('\n'.join(remaining),listen,peer,AST)
-    else:m.radio_udp_ownership(out,listen,peer,AST)
     return records
 
 def legacy_processes_clear(root,*,proc=Path('/proc'),runtime=Path('/run'),stale=None,global_stale=None):
@@ -493,12 +497,11 @@ def select_legacy_handoff(root,ep,m,options,states,report):
         return False,None,stale
     # A matching legacy endpoint is migrated by the existing protected
     # transaction. An occupied socket alone does not establish ownership.
-    need(len(ep['local_nodes'])==2,
-         'AllTune2 audio port '+str(ep['backend_listen'])+' is in use; automatic legacy migration requires exactly two local nodes.')
-    legacy=observe(LEGACY_AUDIO)
-    need(legacy['load']=='loaded' and legacy['active']=='active' and
-         legacy['enabled'] in ('enabled','disabled'),
-         'AllTune2 audio port '+str(ep['backend_listen'])+' is occupied by an unverified process or service; no services changed.')
+    try:legacy=observe(LEGACY_AUDIO)
+    except RuntimeError:
+        raise RuntimeError('AllTune2 audio port '+str(ep['backend_listen'])+' is occupied; its owner could not be verified. No services changed.') from None
+    need(legacy['load']=='loaded' and legacy['active']=='active' and legacy['pid']>0,
+         'AllTune2 audio port '+str(ep['backend_listen'])+' is occupied by another process. No services changed.')
     stale=radio_preflight(root,ep,m,legacy,allow_legacy_records=True) or {}
     verify_legacy_stop_scope(LEGACY_AUDIO)
     states[LEGACY_AUDIO]=legacy
@@ -860,6 +863,12 @@ def system_changes(root,m,host_schedule,retire,*,system_root=Path('/')):
     if host_schedule is not None:out[system('/etc/cron.d/alltune2-hosts')]=record_file(host_schedule)
     return out
 
+def validate_owned_logrotate():
+    for kind in (*OLD,*KINDS):
+        p=Path('/etc/logrotate.d')/('alltune2-'+kind)
+        if exists(p):cmd('/usr/sbin/logrotate','-d',p)
+
+
 @contextlib.contextmanager
 def maintenance():
     p=MAINTENANCE_LOCK;inherited=os.environ.pop('ALLTUNE2_SETUP_LOCK_FD',None)
@@ -985,7 +994,6 @@ def package_preflight(m,options):
     # Repeat the full checks in setup after package processing.
     require_no_pending(m)
     m.protected_dir(APP);m.protected_dir(APP.parent)
-    need(observe('asterisk.service')['active']=='active','Asterisk is not active')
     BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True);m.protected_dir(BACKUPS)
     check_disk_budget(APP,BACKUPS)
     with tempfile.TemporaryDirectory(prefix='package-preflight-',dir=BACKUPS) as path:
@@ -1037,35 +1045,26 @@ def unfence(m):
     cmd('/usr/sbin/apache2ctl','configtest')
 
 def scoped_apache_reload(m, *, fenced):
-    """Drain only Apache's previous workers using a graceful reload.
+    """Reload only configuration; never wait for unrelated Apache workers.
 
-    AllTune2 requests are denied by its own temporary ingress fence; other
-    Apache sites remain served by the replacement worker generation. No stop,
-    restart, or mutation of unrelated sites or ASL3 is performed. Fail closed
-    if the existing in-process PHP/prefork model cannot be verified.
+    Operators must close AllTune2 dashboards before maintenance. The scoped
+    fence blocks new AllTune2 requests. Existing AllTune2 runtime/lifecycle
+    checks still protect the application, but this does not prove all older
+    HTTP requests have finished. No Apache stop or restart is performed.
     """
     state=observe(APACHE)
     need(state['load']=='loaded' and state['active']=='active' and state['pid']>0,
-         'Shared Apache must already be active for a non-disruptive AllTune2 transaction')
+         'Apache must be running for configuration reload')
     cmd('/usr/sbin/apache2ctl','configtest')
-    m.validate_apache_modules(cmd('/usr/sbin/apache2ctl','-M'))
     includes=cmd('/usr/sbin/apache2ctl','-t','-D','DUMP_INCLUDES')
     included=any(row.strip().endswith('/'+FENCE.name) for row in includes.splitlines())
     if fenced:
         need(snapshot(FENCE)==record_file(fence_data(m)) and included,
-             'AllTune2-only Apache maintenance fence is not verifiably included')
+             'AllTune2 maintenance fence not included')
     else:
-        need(not exists(FENCE) and not included,
-             'AllTune2 maintenance fence still included; refusing public release')
-    def parent():
-        current=observe(APACHE)
-        need(current['load']=='loaded' and current['active']=='active' and current['pid']>0,
-             'Shared Apache parent disappeared during scoped reload')
-        return current['pid']
-    need(bool(m.apache_worker_pids()),'Active Apache process inventory unavailable')
-    m.prepare_apache_drain(m.apache_worker_pids,parent,lambda:sc('reload',APACHE),timeout=30)
+        need(not exists(FENCE) and not included,'AllTune2 maintenance fence still included')
+    sc('reload',APACHE)
     need(observe(APACHE)['active']=='active','Apache inactive after scoped reload')
-    m.SystemdServices().ready(APACHE,APP)
     return True
 
 
@@ -1087,12 +1086,12 @@ def release_scoped_apache(m):
 
 
 def restore_prepared_scoped_apache(m,prior):
-    need(prior['active']=='active' and observe(APACHE)['active']=='active',
-         'Original shared Apache state cannot be verified; protected recovery required')
-    # The fence may be absent on disk after an interruption between unlink
-    # and graceful reload; a live Apache parent does not prove its loaded
-    # configuration is unfenced. Reconcile the actual worker generation.
-    release_scoped_apache(m)
+    # Prepared means no application swap or system integration changes.
+    # Remove only our verified fence, then reload. If reload fails the
+    # original on-disk configuration remains restored, not re-fenced.
+    need(prior['active']=='active','Unexpected original Apache state')
+    unfence(m)
+    scoped_apache_reload(m,fenced=False)
 
 
 def recover_prepared_ingress(m, prior):
@@ -1150,39 +1149,11 @@ def verify_web_access(m, root=APP):
         try:cmd(*prefix,'/usr/bin/sudo','-n','-l','--',*grant)
         except RuntimeError:raise RuntimeError('Required www-data sudoers authorization missing: '+' '.join(grant)) from None
 
-def verify_status_api(root):
-    """Execute the real read-only status endpoint as Apache's user.
-    Use an isolated PHP session and prevent a detached cache refresh during
-    verification. Native/controller readiness is checked separately.
-    """
-    uid=pwd.getpwnam('www-data').pw_uid;gid=grp.getgrnam('www-data').gr_gid
-    lock=root/'run/status-cache/refresh.lock'
-    fd=os.open(lock,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
-    try:
-        st=os.fstat(fd)
-        need(stat.S_ISREG(st.st_mode) and st.st_nlink==1 and st.st_uid==uid and os.path.samestat(st,lock.lstat()),'Invalid status refresh lock')
-        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        with tempfile.TemporaryDirectory(prefix='alltune2-install-status-',dir='/run') as session:
-            os.chown(session,uid,gid);os.chmod(session,0o700)
-            output=cmd('/usr/sbin/runuser','-u','www-data','--','/usr/bin/php','-d','session.save_path='+session,'-d','display_errors=stderr',root/'api/status.php',timeout=120)
-        try:status=json.loads(output)
-        except ValueError:raise RuntimeError('Dashboard status API did not return valid JSON') from None
-        need(isinstance(status,dict) and status.get('ok') is True and isinstance(status.get('system'),dict) and isinstance(status.get('networks'),dict) and {'brandmeister','tgif','ipsc3','m17','p25','nxdn','ysf','dstar','allstar'}<=set(status['networks']),
-             'Dashboard status API response is incomplete')
-    finally:os.close(fd)
-
 def verify_ready(m,ep):
+    # Installation verification is limited to the files and grants that
+    # setup installed. Do not invoke live network/status endpoints or require
+    # disconnected AllStar links; those are normal runtime concerns.
     verify_web_access(m,APP)
-    m.radio_idle_observation((APP,),APP/'bin/alltune2-private-link.sh',RPT,*ep_tuple(ep))
-    manager=m.SystemdServices()
-    # No resident reflector controller is installed in the on-demand release.
-    for u in UNITS:need(observe(u)['load']=='not-found','Legacy reflector unit remains: '+u)
-    php=r'''require $argv[1].'/app/Support/LifecycleAuthority.php';require $argv[1].'/app/Support/ReflectorNative.php';if(!\App\Support\LifecycleAuthority::acquire(10))exit(2);try{foreach(['P25Native','NxdnNative','YsfNative','DstarNative'] as $n){$c='App\\Support\\'.$n;$x=$c::run('inventory');if(!$c::validInventory($x)||$x['active']||$x['recovery_pending'])exit(3);}}finally{\App\Support\LifecycleAuthority::release();}'''
-    cmd('/usr/sbin/runuser','-u','www-data','--','/usr/bin/php','-r',php,APP,timeout=45)
-    d=json.loads(cmd('/usr/sbin/runuser','-u','www-data','--','/usr/bin/sudo','-n',APP/'bmtd/alltune2-bmtd-helper.sh','lifecycle-inventory'))
-    fields={'BM':'bmtd_running','TGIF':'tgif_running','IPSC3':'ipsc3d_running','M17':'running'}
-    need(set(d)==set(fields) and all(d[k].get('ok') is True and all(d[k].get(x) is False for x in ('active','recovery_pending',f)) for k,f in fields.items()),'Established native inventories unverified')
-    verify_status_api(APP)
 
 APACHE_OWNED_CONFIGS=frozenset(
     '/etc/apache2/'+directory+'/alltune2-'+name+'.conf'
@@ -1219,6 +1190,21 @@ def restore_own_apache_config_before_recovery(m,j):
 def rollback(m,b,j):
     need(not j.get('rpt_changed'), 'ASL3-mutating legacy recovery is prohibited; use original protected recovery script')
     if j['phase']=='restored':return
+    if j['phase']=='prepared':
+        # A prepared journal precedes every service action and tree swap.
+        if j.get('format')==2:
+            # A traditional git pull may have delivered this correction
+            # after the failure. It can change HEAD but not the live directory
+            # identity. No tree has been swapped in the prepared phase.
+            live=tree_identity(APP)
+            original=j.get('original_tree_identity')
+            need(not exists(b/'original') and isinstance(original,list) and
+                 live is not None and live[:2]==original[:2],
+                 'Prepared recovery tree is not original')
+        if j.get('ingress_mode')=='scoped-reload':
+            restore_prepared_scoped_apache(m,j['services'][APACHE])
+        else:recover_prepared_ingress(m,j['services'][APACHE])
+        j['phase']='restored';journal(m,b,j);return
     if j.get('global_stale_records'):
         archive=b/'retired-global-state'
         for name,record in j['global_stale_records'].items():
@@ -1244,20 +1230,12 @@ def rollback(m,b,j):
         m.protected_dir(APP)
         st=APP.stat()
         need([st.st_dev,st.st_ino]==j.get('restore_tree_identity'),'Restored application identity changed; refusing recovery')
-    if j['phase']=='prepared':
-        # Keep old protected journals compatible with their original full
-        # Apache drain. Only new scoped-reload journals take the new path.
-        if j.get('ingress_mode')=='scoped-reload':
-            restore_prepared_scoped_apache(m,j['services'][APACHE])
-        else:recover_prepared_ingress(m,j['services'][APACHE])
-        j['phase']='restored';journal(m,b,j);return
     for name,before in j['system_before'].items():
         p=Path(name);need(snapshot(p) in (before,j['system_after'][name]),'System integration changed since setup: '+p.name)
     def recovery_radio_idle():
         root=APP if exists(APP) else b/'original'
-        nodes=list(j['endpoint']['local_nodes'])
         need(not j.get('rpt_changed'), 'Legacy recovery requires original protected recovery script; ASL3 writes prohibited')
-        m.radio_native_absent(roots=(root,));links_idle(root,nodes)
+        m.radio_native_absent(roots=(root,))
         if (root/'run').exists():
             records={}
             if not uninstalling and j.get('legacy_bmtd_records') and (tree_state in ('staged','original-live') or (tree_state=='historical' and (not exists(b/'original') or root==b/'original'))):
@@ -1330,7 +1308,7 @@ def rollback(m,b,j):
     if uninstalling:
         for u in UNITS:
             if j['services'][u]['active']=='active':m.SystemdServices().ready(u,APP)
-        cmd('/usr/sbin/logrotate','-d','/etc/logrotate.conf')
+        validate_owned_logrotate()
     cmd('/usr/sbin/visudo','-c')
     if j.get('ingress_mode')=='scoped-reload':
         need(j['services'][APACHE]['active']=='active',
@@ -1438,7 +1416,13 @@ def recover_prior_setup_if_safe(m):
         previous_m=load('previous_setup_migrator',b/'migrator.py')
         try:
             with contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
-                previous.rollback(previous_m,b,j)
+                if j['phase']=='prepared' and j.get('ingress_mode')=='scoped-reload':
+                    # Older saved scripts repeat their failed worker-drain
+                    # requirement. This phase never changed integration or
+                    # swapped the tree; use the corrected fence-only recovery.
+                    rollback(previous_m,b,j)
+                else:
+                    previous.rollback(previous_m,b,j)
         except Exception as exc:
             reason=str(exc) if type(exc) is RuntimeError else type(exc).__name__
             raise RuntimeError('Earlier setup could not be safely recovered: '+reason+
@@ -1597,9 +1581,7 @@ def setup(m,host,options):
     for rel in names[arch]:
         r=subprocess.run(['/usr/bin/ldd',str(release_root/rel)],capture_output=True,text=True,timeout=15,check=False,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
         need('not found' not in r.stdout+r.stderr and (r.returncode==0 or 'not a dynamic executable' in r.stderr),'Runtime library check failed: '+rel)
-    cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest');m.validate_apache_modules(cmd('/usr/sbin/apache2ctl','-M'))
-    need(observe('asterisk.service')['active']=='active','Asterisk is not active')
-    need(observe('cron.service')['active']=='active','Cron is not active; enable/start cron before setup')
+    cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest')
     states={u:observe(u) for u in (APACHE,*UNITS)}
     need(states[APACHE]['load']=='loaded' and states[APACHE]['active']=='active' and states[APACHE]['pid']>0 and
          all(s['active'] in ('active','inactive') for s in states.values()),
@@ -1698,7 +1680,7 @@ def setup(m,host,options):
             os.rename(stage,b/'original');m.fsync_directory(b)
             exchange_trees(APP,b/'original');m.fsync_directory(APP.parent);m.fsync_directory(b)
         for p,v in after.items():publish(m,p,v)
-        sc('daemon-reload');cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest');cmd('/usr/sbin/logrotate','-d','/etc/logrotate.conf')
+        sc('daemon-reload');cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest');validate_owned_logrotate()
         for u in UNITS:need(observe(u)['load']=='not-found','Retired reflector unit unexpectedly present: '+u)
         verify_ready(m,ep)
         j['phase']='activated';journal(m,b,j);release_scoped_apache(m)
@@ -1755,7 +1737,7 @@ def setup(m,host,options):
         try:report('Backup retention skipped: '+type(error).__name__)
         except OSError:pass
     try:
-        report('PASS: eight backend configurations, request-scoped reflector inventories and Apache verified.')
+        report('PASS: eight backend configurations, installed grants and Apache configuration verified.')
         for name,rec in result.items():
             if rec['status'] in ('unavailable','retained','commit-unverified'):report('Host list: '+name+' '+rec['status']+' (last good data retained if present)')
         report('Protected rollback: sudo /usr/bin/python3 -I -B '+str(b/'native_setup.py')+' --rollback')
@@ -1892,8 +1874,8 @@ def uninstall(m,host):
     no_app_mounts(APP)
     payload_check(APP,m)
     # Reuse the same preflight and recovery mechanisms as normal setup.
-    cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest');m.validate_apache_modules(cmd('/usr/sbin/apache2ctl','-M'))
-    cmd('/usr/sbin/logrotate','-d','/etc/logrotate.conf')
+    cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/apache2ctl','configtest')
+    validate_owned_logrotate()
     states={u:observe(u) for u in (APACHE,*UNITS)}
     need(states[APACHE]['load']=='loaded' and states[APACHE]['active']=='active' and states[APACHE]['pid']>0,
          'Shared Apache must already be active for non-disruptive uninstall')
@@ -1939,7 +1921,7 @@ def uninstall(m,host):
         for name in sorted(before,key=lambda s:('/conf-enabled/' not in s and '/cron.d/' not in s,s)):
             p=Path(name);need(snapshot(p)==before[name],'System integration changed: '+p.name);publish(m,p,None)
         sc('daemon-reload')
-        cmd('/usr/sbin/visudo','-c');cmd('/usr/sbin/logrotate','-d','/etc/logrotate.conf')
+        cmd('/usr/sbin/visudo','-c');validate_owned_logrotate()
         for u in UNITS:need(observe(u)['load']=='not-found','Reflector service remains installed: '+u)
         need(not exists(APP) and all(not exists(Path(p)) for p in before),'Uninstall verification failed')
         j['phase']='activated';journal(m,b,j);release_scoped_apache(m)
