@@ -1173,7 +1173,12 @@ def annotate_config(text, example, flat=False):
 
 def migration_candidate(old, example, kind, *, discovered=None):
     """One candidate for preflight, direct migration and protected installation."""
-    return annotate_config(migration_text(old, example, kind, discovered=discovered), example)
+    migrated = migration_text(old, example, kind, discovered=discovered)
+    # An ordinary update is not a documentation cleanup. Preserve the exact
+    # existing bytes when migration did not change the parsed configuration.
+    if parse(migrated) == parse(old):
+        return old
+    return annotate_config(migrated, example)
 
 
 def flat_values(text):
@@ -1233,6 +1238,10 @@ def validated_main_candidate(before, staged, example):
         need(candidate.get(key) in ('0','1'),'Invalid main configuration flag: '+key)
     if candidate['ALLTUNE2_AUTH_ENABLED']=='1':
         need(bool(candidate.get('ALLTUNE2_ADMIN_PASSWORD_HASH')) and bool(candidate.get('ALLTUNE2_ADMIN_USER')),'Enabled login requires existing private authentication settings')
+    # Existing validated main settings, including comments and spacing, do
+    # not need to be rewritten just because setup was run again.
+    if before is not None and candidate == current:
+        return before
     return annotate_config(staged,example,flat=True)
 
 
@@ -1608,7 +1617,9 @@ def stage_known_configs(root, destination, *, verified_endpoint=None):
         # Publish the canonical migrated candidate, not the raw prefill.
         # Otherwise recognized aliases validated by preflight survive in the
         # installed INI, and the next setup can reject the same private file.
-        outputs[rel]=migration_candidate(out,ex,kind) if text.strip() else annotate_config(out,ex)
+        candidate=migration_candidate(out,ex,kind) if text.strip() else annotate_config(out,ex)
+        # Prefill can also normalize text without changing a setting.
+        outputs[rel]=text if text.strip() and parse(candidate)==parse(text) else candidate
         report[kind]={'unfilled_fields':missing}
         if kind in ('bmtd','tgifd','ipsc3d'):
             report[kind]['identity_status']=identity_status
