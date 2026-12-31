@@ -1533,7 +1533,7 @@ def stage_git_update(root,stage,m,*,reference=None):
     return stage
 
 
-def run_git_update(m,options,*,reference=None):
+def run_git_update(m,options,*,reference=None,preflight_only=False):
     """Select candidate code before touching live ingress or files."""
     m.protected_dir(APP);m.protected_dir(APP.parent)
     BACKUPS.mkdir(mode=0o700,parents=True,exist_ok=True);m.protected_dir(BACKUPS)
@@ -1558,7 +1558,14 @@ def run_git_update(m,options,*,reference=None):
             options.update_source=candidate
             # The selected release's own setup drives the existing journal and
             # rollback. A future release is not installed with obsolete rules.
-            engine.setup(new_m,new_h,options)
+            if preflight_only:
+                # Missing dependencies must not cause the installed, older
+                # endpoint parser to reject a valid incoming update. No live
+                # files or services are changed by this preflight. Setup will
+                # independently reselect and fully validate its candidate.
+                engine.package_preflight(new_m,options)
+            else:
+                engine.setup(new_m,new_h,options)
         finally:
             sys.path.remove(str(candidate/'bin'))
             for name,module in prior_modules.items():
@@ -1970,8 +1977,10 @@ def main():
         with maintenance():
             if args.check_recovery:recover_prior_setup_if_safe(m)
             elif args.preflight_packages:
-                if bootstrap:args.update_source=root
-                package_preflight(m,args)
+                if args.update:
+                    if bootstrap:validate_git_layout(root,m)
+                    run_git_update(m,args,reference=root if bootstrap else None,preflight_only=True)
+                else:package_preflight(m,args)
             elif args.uninstall:uninstall(m,host)
             elif args.update:
                 if bootstrap:validate_git_layout(root,m)
