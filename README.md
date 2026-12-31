@@ -45,8 +45,6 @@ sudo git pull origin main
 sudo ./setup_alltune2.sh
 ```
 
-**Upgrading from v1.81.6 or earlier:** use the two commands above, in that order, especially if setup previously reported that it could not verify an existing private audio endpoint. This loads the corrected installer before running setup. You do not need to remove DVSwitch or change a valid ASL3 configuration to work around that error.
-
 After updating, refresh your browser with **Ctrl+F5**. Keep a complete backup of your installation, including `.git`, before pulling if you need to be able to restore the exact previous revision. If setup fails, retain the reported protected recovery directory. If Git refuses the pull, including a conflict involving `data/favorites.txt`, do not force it or discard private files; see the [Configuration Guide](docs/configuration.md#setup-notes). No existing Git tag or release needs to be removed.
 
 ## Configure your networks
@@ -119,7 +117,7 @@ sudo /var/www/html/alltune2/setup_alltune2.sh --update-hostfiles
 | D-Star, P25 or NXDN not listed | Check its enable setting in `config.ini` and its network configuration. |
 | YSF works, FCS does not | Check your FCS DMR ID, frequency fields and six-character grid locator in `ysfd.ini`. |
 | Cannot log in | Use the password command above; do not edit the password hash by hand. |
-| Setup reports a private audio endpoint error | Verify that the private USRP node exists and that the main/private node selection is correct. Use the normal Git update above to obtain v1.81.7 or later; retain the exact error and any reported recovery directory. |
+| Setup reports a private audio endpoint error | Verify that the private USRP node exists and that the main/private node selection is correct. Use the normal Git update above; retain the exact error and any reported recovery directory. |
 | Setup reports an error | Keep the reported protected recovery directory. Do not rerun repeatedly without investigating the error. |
 | Apache or dashboard problems after an ASL3 update | Rerun the normal AllTune2 setup command to check its own Apache integration. |
 
